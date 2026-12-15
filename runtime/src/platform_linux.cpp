@@ -393,9 +393,12 @@ static void sample_input() {
 
     // Netplay input mixing: host controls pad 0 locally, client controls pad 1 locally.
     // The other pad comes from remote input (received by network thread).
+    // Apply input delay: remote input for frame (cur_frame - delay) is what we should use now.
     if (nx::netplay::active()) {
+        int delay = nx::netplay::input_delay();
+        uint64_t remote_frame = cur_frame > (uint64_t)delay ? cur_frame - (uint64_t)delay : 0;
         nx::plat::PadState remote{};
-        if (nx::netplay::get_remote_input(remote)) {
+        if (nx::netplay::get_remote_input(remote_frame, remote)) {
             if (nx::netplay::is_host()) {
                 // Host: pad 1 (player 2) comes from remote client
                 p2 = remote;

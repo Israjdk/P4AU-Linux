@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <random>
 #include <string>
@@ -151,6 +152,11 @@ std::mutex g_remote_mtx;
 nx::plat::PadState g_remote_pad{};   // latest remote input received
 uint64_t g_remote_frame = 0;          // frame of latest remote input
 
+// Buffer of remote inputs per frame (UDP can arrive out of order).
+// Key: frame number. Value: input state for that frame.
+// Kept small (last 16 frames) to avoid memory growth.
+std::map<uint64_t, nx::plat::PadState> g_remote_input_buffer;
+
 // Our local input (platform writes, network thread reads)
 std::mutex g_local_mtx;
 nx::plat::PadState g_local_pad{};
@@ -160,6 +166,15 @@ sock_t g_sock = INVALID_SOCK;
 sockaddr_in g_peer_addr{};
 std::thread g_net_thread;
 bool g_net_stop = false;
+
+// Network statistics (for diagnostics)
+std::atomic<uint64_t> g_net_packets_sent{0};
+std::atomic<uint64_t> g_net_packets_received{0};
+std::atomic<uint64_t> g_net_last_activity_ns{0};  // last time we received any packet from peer
+std::atomic<uint64_t> g_net_rtt_ns{0};             // estimated round-trip time (ns)
+
+// Connection timeout: if no packet from peer for this long, consider disconnected
+constexpr uint64_t kConnectionTimeoutNs = 5'000'000'000ull;  // 5 seconds
 
 // ---- socket helpers --------------------------------------------------------
 bool sock_init() {
@@ -295,6 +310,14 @@ void net_thread() {
                     g_remote_pad.rx = im->rx;
                     g_remote_pad.ry = im->ry;
                     g_remote_frame = im->hdr.frame;
+                    // Store in buffer keyed by frame (for out-of-order UDP delivery)
+                    g_remote_input_buffer[im->hdr.frame] = g_remote_pad;
+                    // Keep buffer small: remove frames older than 16 frames behind
+                    uint64_t cutoff = im->hdr.frame > 16 ? im->hdr.frame - 16 : 0;
+                    while (!g_remote_input_buffer.empty() &&
+                           g_remote_input_buffer.begin()->first < cutoff) {
+                        g_remote_input_buffer.erase(g_remote_input_buffer.begin());
+                    }
                 }
                 g_remote_seq = im->hdr.seq;
 
@@ -303,11 +326,17 @@ void net_thread() {
                     g_host_got_remote_input = true;
                     g_lockstep_cv.notify_all();
                 }
+
+                // Track activity
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
             } else if (hdr->type == kMsgReady) {
                 ReadyMsg* rm = (ReadyMsg*)buf;
                 log("netplay: peer ready (player=%u char=%u)", (unsigned)rm->player_id, (unsigned)rm->character);
                 g_peer_ready = true;
                 peer_character = rm->character;
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
             } else if (hdr->type == kMsgStateHash) {
                 StateHashMsg* sh = (StateHashMsg*)buf;
                 if (sh->hdr.frame >= 6000) {
@@ -323,15 +352,23 @@ void net_thread() {
                         g_desync_count = 0;  // reset on match
                     }
                 }
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
             } else if (hdr->type == kMsgPing) {
                 MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
                 sock_send(g_sock, from, &ph, sizeof(ph));
+                g_net_packets_received++;
             } else if (hdr->type == kMsgFrameAdvance) {
                 FrameAdvanceMsg* fa = (FrameAdvanceMsg*)buf;
                 // Client: host confirmed advancing to this frame
                 g_lockstep_frame = fa->frame;
                 g_client_got_advance = true;
                 g_lockstep_cv.notify_all();
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
+                // Estimate RTT (approximate: half the time since we sent our input)
+                uint64_t now = plat::monotonic_ns();
+                g_net_rtt_ns = now - g_net_last_activity_ns;
             } else if (hdr->type == kMsgDisconnect) {
                 log("netplay: peer disconnected");
                 g_active = false;
@@ -359,6 +396,7 @@ void net_thread() {
             im.rx = local.rx;
             im.ry = local.ry;
             sock_send(g_sock, g_peer_addr, &im, sizeof(im));
+            g_net_packets_sent++;
 
             // Send READY periodically
             static uint32_t last_ready_send = 0;
@@ -518,14 +556,6 @@ void feed_local_input(uint64_t /*frame*/, uint64_t buttons, int32_t lx, int32_t 
     g_local_pad.ry = ry;
 }
 
-// Get remote input (latest received). Called from read_pad()/read_pad2().
-bool get_remote_input(nx::plat::PadState& out) {
-    std::lock_guard lk(g_remote_mtx);
-    if (g_remote_frame == 0) return false;
-    out = g_remote_pad;
-    return true;
-}
-
 // ---- Lockstep API ----------------------------------------------------------
 
 // Should this device advance the game frame?
@@ -591,11 +621,45 @@ void frame_started(uint32_t frame) {
     g_host_got_remote_input = false;
 }
 
+// Get remote input for a specific frame (for lockstep). Called from read_pad()/read_pad2().
+// Looks up the buffer first (UDP may arrive out of order), falls back to latest.
+bool get_remote_input(uint64_t frame, nx::plat::PadState& out) {
+    std::lock_guard lk(g_remote_mtx);
+    // Try exact frame first
+    auto it = g_remote_input_buffer.find(frame);
+    if (it != g_remote_input_buffer.end()) {
+        out = it->second;
+        return true;
+    }
+    // Fall back to latest if we have any
+    if (g_remote_frame > 0) {
+        out = g_remote_pad;
+        return true;
+    }
+    return false;
+}
+
+// Check if peer has been silent too long (possible disconnection).
+bool peer_disconnected() {
+    if (!g_active.load()) return false;
+    uint64_t now = plat::monotonic_ns();
+    if (g_net_last_activity_ns == 0) return false;  // no activity yet
+    return (now - g_net_last_activity_ns) > kConnectionTimeoutNs;
+}
+
 void on_frame() {
     if (!g_active.load()) return;
 
     uint32_t current_frame = (uint32_t)g_frame.load();
     g_lockstep_frame = current_frame;
+
+    // Check for peer disconnection (no packets for 5 seconds)
+    if (peer_disconnected()) {
+        log("netplay: peer disconnected (no activity for %llu ms)",
+            kConnectionTimeoutNs / 1'000'000ull);
+        g_active = false;
+        return;
+    }
 
     if (g_host.load()) {
         // Host: wait for remote input for this frame (very short timeout - never block forever)
@@ -616,6 +680,7 @@ void on_frame() {
             fa.hdr.frame = current_frame;
             fa.frame = current_frame;
             sock_send(g_sock, g_peer_addr, &fa, sizeof(fa));
+            g_net_packets_sent++;
         }
     } else {
         // Client: wait until host confirms advancing to this frame (short timeout)
@@ -663,6 +728,18 @@ bool is_client() {
 
 bool is_host() {
     return g_active.load() && g_host.load();
+}
+
+uint64_t net_packets_sent() {
+    return g_net_packets_sent.load();
+}
+
+uint64_t net_packets_received() {
+    return g_net_packets_received.load();
+}
+
+uint64_t net_rtt_ns() {
+    return g_net_rtt_ns.load();
 }
 
 }  // namespace nx::netplay
