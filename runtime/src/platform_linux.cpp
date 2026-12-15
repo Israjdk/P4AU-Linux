@@ -384,6 +384,28 @@ static void sample_input() {
         }
     }
 
+    // Register local inputs for netplay sending (called before mixing below)
+    uint64_t cur_frame = nx::g_frame.load();
+    nx::netplay::feed_local_input(cur_frame, p2.buttons, p2.lx, p2.ly, p2.rx, p2.ry);
+    if (!skip_p1_keyboard) {
+        nx::netplay::feed_local_input(cur_frame, p1.buttons, p1.lx, p1.ly, p1.rx, p1.ry);
+    }
+
+    // Netplay input mixing: host controls pad 0 locally, client controls pad 1 locally.
+    // The other pad comes from remote input (received by network thread).
+    if (nx::netplay::active()) {
+        nx::plat::PadState remote{};
+        if (nx::netplay::get_remote_input(remote)) {
+            if (nx::netplay::is_host()) {
+                // Host: pad 1 (player 2) comes from remote client
+                p2 = remote;
+            } else {
+                // Client: pad 0 (player 1 / menu) comes from remote host
+                p1 = remote;
+            }
+        }
+    }
+
     {
         std::lock_guard lk(g_pad_lock);
         g_pad = p1;
@@ -394,22 +416,14 @@ static void sample_input() {
 void read_pad(PadState& p) {
     {
         std::lock_guard lk(g_pad_lock);
-        p.buttons |= g_pad.buttons;
-        if (g_pad.lx) p.lx = g_pad.lx;
-        if (g_pad.ly) p.ly = g_pad.ly;
-        if (g_pad.rx) p.rx = g_pad.rx;
-        if (g_pad.ry) p.ry = g_pad.ry;
+        p = g_pad;
     }
     input_script(p);
 }
 
 bool read_pad2(PadState& p) {
     std::lock_guard lk(g_pad_lock);
-    p.buttons |= g_pad2.buttons;
-    if (g_pad2.lx) p.lx = g_pad2.lx;
-    if (g_pad2.ly) p.ly = g_pad2.ly;
-    if (g_pad2.rx) p.rx = g_pad2.rx;
-    if (g_pad2.ry) p.ry = g_pad2.ry;
+    p = g_pad2;
     input_script(p, 1);  // NX_INPUT_SCRIPT_P2
     return (g_pad2.buttons || g_pad2.lx || g_pad2.ly || g_pad2.rx || g_pad2.ry);
 }

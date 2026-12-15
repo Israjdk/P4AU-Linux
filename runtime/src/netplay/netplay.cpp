@@ -1,12 +1,11 @@
-// Netplay LAN (local network) implementation: UDP lockstep frame exchange.
+// Netplay LAN (local network) implementation: simple UDP input exchange.
 // Host (NX_NET_HOST=1) listens on port 27015, Client (NX_NET_JOIN=<IP>) connects.
 // Both peers run deterministic mode with the same seed and exchange inputs every frame.
-// Menu sync: both peers must send READY before the host allows advancing to Versus.
+// Menu sync: client mirrors host's pad 0 inputs so both see the same menus.
+// Input delay: NX_NET_DELAY=<n> frames (default 2).
 
 #include "netplay.h"
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -16,7 +15,6 @@
 #include <random>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include <nx/runtime.h>
 #include "determinism.h"
@@ -49,7 +47,7 @@ namespace {
 
 constexpr uint16_t kPort = 27015;
 constexpr uint32_t kMagic = 0x4E584E50;  // "NXNP"
-constexpr int kMaxRecvPerIter = 8;
+constexpr int kMaxRecvPerIter = 32;
 
 constexpr uint8_t kMsgDiscover = 1;
 constexpr uint8_t kMsgJoin = 2;
@@ -103,33 +101,42 @@ struct StateHashMsg {
     uint64_t hash;
 };
 
+}  // namespace
+
+// ---- shared state ----------------------------------------------------------
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_host{false};
 std::atomic<int> g_my_player{-1};
 std::atomic<uint64_t> g_session_seed{0};
 std::atomic<uint32_t> g_local_seq{0};
 std::atomic<uint32_t> g_remote_seq{0};
-std::atomic<uint64_t> g_last_input_frame{0};
 std::atomic<bool> g_desync{false};
 
+// Menu sync
 std::atomic<bool> g_my_ready{false};
 std::atomic<bool> g_peer_ready{false};
 std::atomic<uint8_t> my_character{0};
 std::atomic<uint8_t> peer_character{0};
 
+// Input delay
+std::atomic<int> g_input_delay{1};
+
+// ---- Remote input state (network thread writes, platform reads) ------------
+std::mutex g_remote_mtx;
+nx::plat::PadState g_remote_pad{};   // latest remote input received
+uint64_t g_remote_frame = 0;          // frame of latest remote input
+
+// Our local input (platform writes, network thread reads)
+std::mutex g_local_mtx;
+nx::plat::PadState g_local_pad{};
+
+// ---- socket and thread state -----------------------------------------------
 sock_t g_sock = INVALID_SOCK;
 sockaddr_in g_peer_addr{};
 std::thread g_net_thread;
 bool g_net_stop = false;
 
-std::mutex g_input_mtx;
-struct PendingInput {
-    uint64_t frame;
-    uint64_t buttons;
-    int32_t lx, ly, rx, ry;
-};
-std::vector<PendingInput> g_pending_inputs;
-
+// ---- socket helpers --------------------------------------------------------
 bool sock_init() {
 #if defined(_WIN32)
     WSADATA wsa;
@@ -190,15 +197,16 @@ uint64_t gen_seed() {
     return gen();
 }
 
+// ---- network thread --------------------------------------------------------
 void net_thread() {
     log("netplay: network thread started");
 
     char buf[2048];
     sockaddr_in from{};
     uint32_t last_ping = 0;
-    uint32_t last_ready_send = 0;
 
     while (!g_net_stop) {
+        // ---- Receive (bounded) ----
         int recv_count = 0;
         while (recv_count < kMaxRecvPerIter) {
             recv_count++;
@@ -254,14 +262,16 @@ void net_thread() {
                 }
             } else if (hdr->type == kMsgInput) {
                 InputMsg* im = (InputMsg*)buf;
-                if (im->hdr.frame > g_last_input_frame.load()) {
-                    std::lock_guard lk(g_input_mtx);
-                    PendingInput pi{im->hdr.frame, im->buttons, im->lx, im->ly, im->rx, im->ry};
-                    auto it = std::lower_bound(g_pending_inputs.begin(), g_pending_inputs.end(), pi.frame,
-                        [](const PendingInput& a, uint64_t f) { return a.frame < f; });
-                    g_pending_inputs.insert(it, pi);
-                    g_remote_seq = im->hdr.seq;
+                {
+                    std::lock_guard lk(g_remote_mtx);
+                    g_remote_pad.buttons = im->buttons;
+                    g_remote_pad.lx = im->lx;
+                    g_remote_pad.ly = im->ly;
+                    g_remote_pad.rx = im->rx;
+                    g_remote_pad.ry = im->ry;
+                    g_remote_frame = im->hdr.frame;
                 }
+                g_remote_seq = im->hdr.seq;
             } else if (hdr->type == kMsgReady) {
                 ReadyMsg* rm = (ReadyMsg*)buf;
                 log("netplay: peer ready (player=%u char=%u)", (unsigned)rm->player_id, (unsigned)rm->character);
@@ -286,20 +296,30 @@ void net_thread() {
             }
         }
 
+        // ---- Send our local input every frame ----
         if (g_active.load() && g_peer_addr.sin_port != 0) {
-            nx::plat::PadState p = nx::hid::read_local(g_my_player.load());
+            uint64_t cur_frame = g_frame.load();
+
+            nx::plat::PadState local{};
+            {
+                std::lock_guard lk(g_local_mtx);
+                local = g_local_pad;
+            }
+
             InputMsg im{};
             im.hdr.magic = kMagic;
             im.hdr.type = kMsgInput;
             im.hdr.seq = g_local_seq++;
-            im.hdr.frame = g_frame.load();
-            im.buttons = p.buttons;
-            im.lx = p.lx;
-            im.ly = p.ly;
-            im.rx = p.rx;
-            im.ry = p.ry;
+            im.hdr.frame = cur_frame;
+            im.buttons = local.buttons;
+            im.lx = local.lx;
+            im.ly = local.ly;
+            im.rx = local.rx;
+            im.ry = local.ry;
             sock_send(g_sock, g_peer_addr, &im, sizeof(im));
 
+            // Send READY periodically
+            static uint32_t last_ready_send = 0;
             uint32_t now = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             if (now - last_ready_send > 500) {
@@ -308,23 +328,25 @@ void net_thread() {
                 rm.hdr.magic = kMagic;
                 rm.hdr.type = kMsgReady;
                 rm.hdr.seq = g_local_seq++;
-                rm.hdr.frame = g_frame.load();
+                rm.hdr.frame = cur_frame;
                 rm.player_id = (uint8_t)g_my_player.load();
                 rm.character = my_character.load();
                 sock_send(g_sock, g_peer_addr, &rm, sizeof(rm));
             }
 
-            if (g_frame.load() >= 6000 && g_frame.load() % 60 == 0) {
+            // Send state hash every 60 frames (battle only, after frame 6000)
+            if (cur_frame >= 6000 && cur_frame % 60 == 0) {
                 StateHashMsg sh{};
                 sh.hdr.magic = kMagic;
                 sh.hdr.type = kMsgStateHash;
                 sh.hdr.seq = g_local_seq++;
-                sh.hdr.frame = g_frame.load();
+                sh.hdr.frame = cur_frame;
                 sh.hash = nx::netplay::state_hash();
                 sock_send(g_sock, g_peer_addr, &sh, sizeof(sh));
             }
         }
 
+        // ---- Ping every 2 seconds ----
         uint32_t now2 = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if (now2 - last_ping > 2000 && g_peer_addr.sin_port != 0) {
@@ -333,7 +355,7 @@ void net_thread() {
             sock_send(g_sock, g_peer_addr, &ph, sizeof(ph));
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     sock_close(g_sock);
@@ -341,10 +363,7 @@ void net_thread() {
     log("netplay: network thread stopped");
 }
 
-}  // namespace (anonymous)
-
-// ---- public API (in nx::netplay) -------------------------------------------
-
+// ---- public API ------------------------------------------------------------
 void start() {
     if (!sock_init()) {
         log("netplay: socket init failed");
@@ -353,6 +372,7 @@ void start() {
 
     const char* host_env = std::getenv("NX_NET_HOST");
     const char* join_env = std::getenv("NX_NET_JOIN");
+    const char* delay_env = std::getenv("NX_NET_DELAY");
 
     if (!host_env && !join_env) {
         log("netplay: no NX_NET_HOST or NX_NET_JOIN, offline mode");
@@ -362,6 +382,11 @@ void start() {
     g_host = (host_env && host_env[0] == '1');
     g_session_seed = gen_seed();
     g_my_player = g_host ? 0 : -1;
+
+    if (delay_env) g_input_delay = std::atoi(delay_env);
+    if (g_input_delay < 1) g_input_delay = 1;
+    if (g_input_delay > 30) g_input_delay = 30;
+    log("netplay: input delay = %d frames", g_input_delay.load());
 
     g_sock = sock_create_udp();
     if (g_sock == INVALID_SOCK) {
@@ -410,7 +435,7 @@ void start() {
         log("netplay: sent join to %s", join_env);
 
         const uint64_t timeout_ns = 15'000'000'000ull;
-        const uint64_t resend_ns = 500'000'000ull;
+        const uint64_t resend_ns = 300'000'000ull;
         uint64_t t0 = plat::monotonic_ns();
         uint64_t last_send = t0;
         while (!g_active.load() && plat::monotonic_ns() - t0 < timeout_ns) {
@@ -437,32 +462,30 @@ bool active() {
     return g_active.load();
 }
 
+int input_delay() {
+    return g_input_delay.load();
+}
+
+// Store our local input for sending to peer (called from sample_input()).
+void feed_local_input(uint64_t /*frame*/, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    std::lock_guard lk(g_local_mtx);
+    g_local_pad.buttons = buttons;
+    g_local_pad.lx = lx;
+    g_local_pad.ly = ly;
+    g_local_pad.rx = rx;
+    g_local_pad.ry = ry;
+}
+
+// Get remote input (latest received). Called from read_pad()/read_pad2().
+bool get_remote_input(nx::plat::PadState& out) {
+    std::lock_guard lk(g_remote_mtx);
+    if (g_remote_frame == 0) return false;
+    out = g_remote_pad;
+    return true;
+}
+
 void on_frame() {
     if (!g_active.load()) return;
-
-    int remote_player = g_host ? 1 : 0;
-    uint64_t current_frame = g_frame.load();
-
-    std::lock_guard lk(g_input_mtx);
-    while (!g_pending_inputs.empty() && g_pending_inputs.front().frame <= current_frame) {
-        const auto& pi = g_pending_inputs.front();
-        nx::plat::PadState p{};
-        p.buttons = pi.buttons;
-        p.lx = pi.lx;
-        p.ly = pi.ly;
-        p.rx = pi.rx;
-        p.ry = pi.ry;
-        hid::set_remote_input(remote_player, pi.frame, p);
-
-        // Client: mirror host's pad 0 inputs to client's pad 0 for menu sync
-        // This lets the client navigate menus exactly like the host
-        if (!g_host) {
-            hid::set_remote_input(0, pi.frame, p);
-        }
-
-        g_last_input_frame = pi.frame;
-        g_pending_inputs.erase(g_pending_inputs.begin());
-    }
 
     if (g_desync.load()) {
         log("netplay: desync detected, stopping");
@@ -493,6 +516,10 @@ uint8_t get_peer_character() {
 
 bool is_client() {
     return g_active.load() && !g_host.load();
+}
+
+bool is_host() {
+    return g_active.load() && g_host.load();
 }
 
 }  // namespace nx::netplay
