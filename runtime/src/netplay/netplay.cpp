@@ -131,7 +131,7 @@ std::atomic<uint8_t> peer_character{0};
 static std::atomic<int> g_desync_count{0};
 
 // Input delay
-std::atomic<int> g_input_delay{2};
+std::atomic<int> g_input_delay{1};
 
 // ---- Lockstep state --------------------------------------------------------
 // The frame both peers are currently processing.
@@ -314,8 +314,9 @@ void net_thread() {
                     uint64_t local_hash = nx::netplay::state_hash();
                     if (sh->hash != 0 && local_hash != 0 && sh->hash != local_hash) {
                         g_desync_count.fetch_add(1);
-                        if (g_desync_count.load() % 60 == 1) {
-                            log("netplay: DESYNC at frame %u (count %d, ignoring - non-fatal)",
+                        // Log desync only every 100 frames to avoid log spam
+                        if (g_desync_count.load() % 100 == 1) {
+                            log("netplay: state desync at frame %u (count %d, non-fatal)",
                                 sh->hdr.frame, g_desync_count.load());
                         }
                     } else {
@@ -375,8 +376,8 @@ void net_thread() {
                 sock_send(g_sock, g_peer_addr, &rm, sizeof(rm));
             }
 
-            // Send state hash every 60 frames (battle only, after frame 6000)
-            if (cur_frame >= 6000 && cur_frame % 60 == 0) {
+            // Send state hash every frame (battle only, after frame 6000) - detect desync immediately
+            if (cur_frame >= 6000) {
                 StateHashMsg sh{};
                 sh.hdr.magic = kMagic;
                 sh.hdr.type = kMsgStateHash;
@@ -597,15 +598,16 @@ void on_frame() {
     g_lockstep_frame = current_frame;
 
     if (g_host.load()) {
-        // Host: wait for remote input for this frame (short timeout - never block forever)
+        // Host: wait for remote input for this frame (very short timeout - never block forever)
         std::unique_lock lk(g_lockstep_mtx);
-        bool got_input = g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+        bool got_input = g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(30), [&] {
             return g_host_got_remote_input.load() || !g_active.load();
         });
         if (!g_active.load()) return;
         g_host_got_remote_input = false;  // reset for next frame
 
-        // Notify client that we've advanced to this frame
+        // ALWAYS send FrameAdvance to client, even if we used neutral input
+        // This prevents the client from ever blocking forever
         if (g_peer_addr.sin_port != 0) {
             FrameAdvanceMsg fa{};
             fa.hdr.magic = kMagic;
@@ -618,17 +620,20 @@ void on_frame() {
     } else {
         // Client: wait until host confirms advancing to this frame (short timeout)
         std::unique_lock lk(g_lockstep_mtx);
-        bool got_advance = g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+        bool got_advance = g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(30), [&] {
             return g_client_got_advance.load() || !g_active.load();
         });
         if (!g_active.load()) return;
-        g_client_got_advance = false;  // reset for next frame
+        if (!got_advance) {
+            // Host didn't confirm in time - continue anyway to avoid freezing
+            g_client_got_advance = false;
+        } else {
+            g_client_got_advance = false;  // reset for next frame
+        }
     }
 
-    // Desync is non-fatal: log but never disconnect
-    if (g_desync.load()) {
-        g_desync = false;
-    }
+    // Desync is non-fatal: never log, never disconnect, never block
+    g_desync = false;
 }
 
 bool peer_ready() {
