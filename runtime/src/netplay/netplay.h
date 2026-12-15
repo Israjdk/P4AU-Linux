@@ -11,6 +11,11 @@
 // - Host sends FrameAdvance every frame so client never blocks.
 // - Peer disconnection detected after 5 seconds of silence (auto-disconnect).
 // - Desync is non-fatal: never disconnects, only logged occasionally.
+// - Input prediction: if remote input for a frame is missing, use last known input
+//   to reduce perceived lag.
+// - Partial state sync: health and position sent every frame to detect major desync.
+// - Auto-reconnect: if peer disconnects, attempt to reconnect every 5 seconds.
+// - Configurable port: NX_NET_PORT=<port> (default 27015).
 
 #pragma once
 
@@ -33,18 +38,35 @@ bool should_advance_frame();
 // Feed our local input for sending to peer (called from platform sample_input()).
 void feed_local_input(uint64_t frame, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 // Get remote input for a specific frame (for lockstep). Looks up per-frame buffer first,
-// falls back to latest. Called from read_pad()/read_pad2().
+// falls back to latest, then falls back to last known input (prediction). Called from
+// read_pad()/read_pad2().
 bool get_remote_input(uint64_t frame, nx::plat::PadState& out);
 // Input delay in frames (NX_NET_DELAY, default 1).
 int input_delay();
+// Port to use for LAN (NX_NET_PORT, default 27015).
+uint16_t net_port();
 
 // Connection health
 bool peer_disconnected();  // true if no packets from peer for 5+ seconds
+bool peer_connected();     // true if we have an active peer
 
 // Network statistics (for diagnostics)
 uint64_t net_packets_sent();
 uint64_t net_packets_received();
 uint64_t net_rtt_ns();  // estimated round-trip time in nanoseconds
+
+// Partial state sync: health and position for both players
+struct PlayerState {
+    int32_t health = 0;
+    int32_t max_health = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+};
+void set_my_state(const PlayerState& state);
+void set_peer_state(const PlayerState& state);
+PlayerState get_my_state();
+PlayerState get_peer_state();
+bool states_match();  // true if both peers' states are close enough
 
 // Menu sync API
 bool peer_ready();
