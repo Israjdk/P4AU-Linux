@@ -1,6 +1,7 @@
-// Netplay LAN (local network) implementation: UDP broadcast discovery + lockstep frame exchange.
-// Two peers: one hosts (NX_NET_HOST=1), one joins (NX_NET_JOIN=<host IP>).
-// Both must have the same game version and deterministic mode enabled (same seed).
+// Netplay LAN (local network) implementation: UDP lockstep frame exchange.
+// Host (NX_NET_HOST=1) listens on port 27015, Client (NX_NET_JOIN=<IP>) connects.
+// Both peers run deterministic mode with the same seed and exchange inputs every frame.
+// Menu sync: both peers must send READY before the host allows advancing to Versus.
 
 #include "netplay.h"
 
@@ -30,20 +31,16 @@ using sock_t = SOCKET;
 constexpr sock_t INVALID_SOCK = INVALID_SOCKET;
 #define sock_close(s) closesocket(s)
 #define sock_errno() WSAGetLastError()
-#define sock_strerror(e) std::to_string(e).c_str()
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <net/if.h>
-#include <ifaddrs.h>
 using sock_t = int;
 constexpr sock_t INVALID_SOCK = -1;
 #define sock_close(s) close(s)
 #define sock_errno() errno
-#define sock_strerror(e) strerror(e)
 #endif
 
 namespace nx::netplay {
@@ -52,13 +49,16 @@ namespace {
 
 constexpr uint16_t kPort = 27015;
 constexpr uint32_t kMagic = 0x4E584E50;  // "NXNP"
-constexpr uint8_t kMsgDiscover = 1;       // host -> broadcast
-constexpr uint8_t kMsgJoin = 2;           // client -> host
-constexpr uint8_t kMsgAccept = 3;         // host -> client
-constexpr uint8_t kMsgInput = 4;          // frame input exchange
-constexpr uint8_t kMsgPing = 5;
-constexpr uint8_t kMsgStateHash = 6;      // desync check
-constexpr uint8_t kMsgDisconnect = 7;
+constexpr int kMaxRecvPerIter = 8;
+
+constexpr uint8_t kMsgDiscover = 1;
+constexpr uint8_t kMsgJoin = 2;
+constexpr uint8_t kMsgAccept = 3;
+constexpr uint8_t kMsgInput = 4;
+constexpr uint8_t kMsgReady = 5;
+constexpr uint8_t kMsgStateHash = 6;
+constexpr uint8_t kMsgPing = 7;
+constexpr uint8_t kMsgDisconnect = 8;
 
 struct MsgHdr {
     uint32_t magic;
@@ -83,7 +83,7 @@ struct JoinMsg {
 struct AcceptMsg {
     MsgHdr hdr;
     uint64_t seed;
-    uint8_t player_id;  // 0 = host (P1), 1 = client (P2)
+    uint8_t player_id;
 };
 
 struct InputMsg {
@@ -92,25 +92,34 @@ struct InputMsg {
     int32_t lx, ly, rx, ry;
 };
 
+struct ReadyMsg {
+    MsgHdr hdr;
+    uint8_t player_id;
+    uint8_t character;
+};
+
 struct StateHashMsg {
     MsgHdr hdr;
     uint64_t hash;
 };
 
-// State
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_host{false};
-std::atomic<int> g_my_player{-1};  // 0 = P1 (host), 1 = P2 (client)
+std::atomic<int> g_my_player{-1};
 std::atomic<uint64_t> g_session_seed{0};
 std::atomic<uint32_t> g_local_seq{0};
 std::atomic<uint32_t> g_remote_seq{0};
 std::atomic<uint64_t> g_last_input_frame{0};
 std::atomic<bool> g_desync{false};
 
+std::atomic<bool> g_my_ready{false};
+std::atomic<bool> g_peer_ready{false};
+std::atomic<uint8_t> my_character{0};
+std::atomic<uint8_t> peer_character{0};
+
 sock_t g_sock = INVALID_SOCK;
 sockaddr_in g_peer_addr{};
 std::thread g_net_thread;
-std::mutex g_net_mtx;
 bool g_net_stop = false;
 
 std::mutex g_input_mtx;
@@ -119,9 +128,8 @@ struct PendingInput {
     uint64_t buttons;
     int32_t lx, ly, rx, ry;
 };
-std::vector<PendingInput> g_pending_inputs;  // inputs received from peer, sorted by frame
+std::vector<PendingInput> g_pending_inputs;
 
-// --- socket helpers ---
 bool sock_init() {
 #if defined(_WIN32)
     WSADATA wsa;
@@ -142,9 +150,7 @@ sock_t sock_create_udp() {
     if (s == INVALID_SOCK) return INVALID_SOCK;
     int opt = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
-    // Broadcast
     setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char*)&opt, sizeof(opt));
-    // Non-blocking
 #if defined(_WIN32)
     u_long mode = 1;
     ioctlsocket(s, FIONBIO, &mode);
@@ -184,107 +190,100 @@ uint64_t gen_seed() {
     return gen();
 }
 
-// --- network thread ---
 void net_thread() {
     log("netplay: network thread started");
 
     char buf[2048];
     sockaddr_in from{};
     uint32_t last_ping = 0;
+    uint32_t last_ready_send = 0;
 
     while (!g_net_stop) {
-        // Receive
-        while (sock_recv(g_sock, buf, sizeof(buf), &from)) {
+        int recv_count = 0;
+        while (recv_count < kMaxRecvPerIter) {
+            recv_count++;
+            if (!sock_recv(g_sock, buf, sizeof(buf), &from)) break;
+
             MsgHdr* hdr = (MsgHdr*)buf;
             if (hdr->magic != kMagic) continue;
 
-            switch (hdr->type) {
-            case kMsgDiscover: {
-                if (!g_host.load()) break;
-                DiscoverMsg* dm = (DiscoverMsg*)buf;
-                log("netplay: discover from %s (seed=%llu)", sock_addr_str(from).c_str(), (unsigned long long)dm->seed);
-                // Send accept
-                AcceptMsg am{};
-                am.hdr.magic = kMagic;
-                am.hdr.type = kMsgAccept;
-                am.hdr.seq = g_local_seq++;
-                am.hdr.frame = 0;
-                am.seed = g_session_seed.load();
-                am.player_id = 1;  // client is P2
-                sock_send(g_sock, from, &am, sizeof(am));
-                // Store peer
-                g_peer_addr = from;
-                g_remote_seq = 0;
-                break;
-            }
-            case kMsgJoin: {
-                if (!g_host.load()) break;
-                JoinMsg* jm = (JoinMsg*)buf;
-                log("netplay: join from %s (seed=%llu)", sock_addr_str(from).c_str(), (unsigned long long)jm->seed);
-                // Send accept
-                AcceptMsg am{};
-                am.hdr.magic = kMagic;
-                am.hdr.type = kMsgAccept;
-                am.hdr.seq = g_local_seq++;
-                am.hdr.frame = 0;
-                am.seed = g_session_seed.load();
-                am.player_id = 1;
-                sock_send(g_sock, from, &am, sizeof(am));
-                g_peer_addr = from;
-                g_remote_seq = 0;
-                g_active = true;
-                break;
-            }
-            case kMsgAccept: {
-                if (g_host.load()) break;
-                AcceptMsg* am = (AcceptMsg*)buf;
-                log("netplay: accepted by host %s, my player=%u, seed=%llu",
-                    sock_addr_str(from).c_str(), (unsigned)am->player_id, (unsigned long long)am->seed);
-                g_session_seed = am->seed;
-                g_my_player = am->player_id;
-                g_peer_addr = from;
-                g_remote_seq = 0;
-                g_active = true;
-                det::start_session(am->seed);
-                break;
-            }
-            case kMsgInput: {
+            if (hdr->type == kMsgDiscover) {
+                if (!g_host.load()) {} else {
+                    DiscoverMsg* dm = (DiscoverMsg*)buf;
+                    log("netplay: discover from %s (seed=%llu)", sock_addr_str(from).c_str(),
+                        (unsigned long long)dm->seed);
+                    AcceptMsg am{};
+                    am.hdr.magic = kMagic;
+                    am.hdr.type = kMsgAccept;
+                    am.hdr.seq = g_local_seq++;
+                    am.hdr.frame = 0;
+                    am.seed = g_session_seed.load();
+                    am.player_id = 1;
+                    sock_send(g_sock, from, &am, sizeof(am));
+                    g_peer_addr = from;
+                    g_remote_seq = 0;
+                }
+            } else if (hdr->type == kMsgJoin) {
+                if (!g_host.load()) {} else {
+                    JoinMsg* jm = (JoinMsg*)buf;
+                    log("netplay: join from %s (seed=%llu)", sock_addr_str(from).c_str(),
+                        (unsigned long long)jm->seed);
+                    AcceptMsg am{};
+                    am.hdr.magic = kMagic;
+                    am.hdr.type = kMsgAccept;
+                    am.hdr.seq = g_local_seq++;
+                    am.hdr.frame = 0;
+                    am.seed = g_session_seed.load();
+                    am.player_id = 1;
+                    sock_send(g_sock, from, &am, sizeof(am));
+                    g_peer_addr = from;
+                    g_remote_seq = 0;
+                    g_active = true;
+                }
+            } else if (hdr->type == kMsgAccept) {
+                if (g_host.load()) {} else {
+                    AcceptMsg* am = (AcceptMsg*)buf;
+                    log("netplay: accepted by host %s, my player=%u, seed=%llu",
+                        sock_addr_str(from).c_str(), (unsigned)am->player_id, (unsigned long long)am->seed);
+                    g_session_seed = am->seed;
+                    g_my_player = am->player_id;
+                    g_peer_addr = from;
+                    g_remote_seq = 0;
+                    g_active = true;
+                    det::start_session(am->seed);
+                }
+            } else if (hdr->type == kMsgInput) {
                 InputMsg* im = (InputMsg*)buf;
-                if (im->hdr.frame <= g_last_input_frame.load()) break;  // stale
-                std::lock_guard lk(g_input_mtx);
-                PendingInput pi{im->hdr.frame, im->buttons, im->lx, im->ly, im->rx, im->ry};
-                auto it = std::lower_bound(g_pending_inputs.begin(), g_pending_inputs.end(), pi.frame,
-                    [](const PendingInput& a, uint64_t f) { return a.frame < f; });
-                g_pending_inputs.insert(it, pi);
-                g_remote_seq = im->hdr.seq;
-                break;
-            }
-            case kMsgStateHash: {
+                if (im->hdr.frame > g_last_input_frame.load()) {
+                    std::lock_guard lk(g_input_mtx);
+                    PendingInput pi{im->hdr.frame, im->buttons, im->lx, im->ly, im->rx, im->ry};
+                    auto it = std::lower_bound(g_pending_inputs.begin(), g_pending_inputs.end(), pi.frame,
+                        [](const PendingInput& a, uint64_t f) { return a.frame < f; });
+                    g_pending_inputs.insert(it, pi);
+                    g_remote_seq = im->hdr.seq;
+                }
+            } else if (hdr->type == kMsgReady) {
+                ReadyMsg* rm = (ReadyMsg*)buf;
+                log("netplay: peer ready (player=%u char=%u)", (unsigned)rm->player_id, (unsigned)rm->character);
+                g_peer_ready = true;
+                peer_character = rm->character;
+            } else if (hdr->type == kMsgStateHash) {
                 StateHashMsg* sh = (StateHashMsg*)buf;
                 uint64_t local_hash = nx::netplay::state_hash();
-                // Only check desync if both hashes are non-zero (valid battle state)
                 if (sh->hash != 0 && local_hash != 0 && sh->hash != local_hash) {
                     log("netplay: DESYNC at frame %u! local=%016llx remote=%016llx",
                         sh->hdr.frame, (unsigned long long)local_hash, (unsigned long long)sh->hash);
                     g_desync = true;
                 }
-                break;
-            }
-            case kMsgPing:
-                // Reply with ping
-                {
-                    MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
-                    sock_send(g_sock, from, &ph, sizeof(ph));
-                }
-                break;
-            case kMsgDisconnect:
+            } else if (hdr->type == kMsgPing) {
+                MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
+                sock_send(g_sock, from, &ph, sizeof(ph));
+            } else if (hdr->type == kMsgDisconnect) {
                 log("netplay: peer disconnected");
                 g_active = false;
-                break;
             }
         }
 
-        // Send our input every frame
         if (g_active.load() && g_peer_addr.sin_port != 0) {
             nx::plat::PadState p = nx::hid::read_local(g_my_player.load());
             InputMsg im{};
@@ -299,8 +298,21 @@ void net_thread() {
             im.ry = p.ry;
             sock_send(g_sock, g_peer_addr, &im, sizeof(im));
 
-            // Send state hash every 60 frames, but only after frame 300 (5 seconds) to allow battle to start
-            if (g_active.load() && g_frame.load() >= 300 && g_frame.load() % 60 == 0) {
+            uint32_t now = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now - last_ready_send > 500) {
+                last_ready_send = now;
+                ReadyMsg rm{};
+                rm.hdr.magic = kMagic;
+                rm.hdr.type = kMsgReady;
+                rm.hdr.seq = g_local_seq++;
+                rm.hdr.frame = g_frame.load();
+                rm.player_id = (uint8_t)g_my_player.load();
+                rm.character = my_character.load();
+                sock_send(g_sock, g_peer_addr, &rm, sizeof(rm));
+            }
+
+            if (g_frame.load() >= 300 && g_frame.load() % 60 == 0) {
                 StateHashMsg sh{};
                 sh.hdr.magic = kMagic;
                 sh.hdr.type = kMsgStateHash;
@@ -311,11 +323,10 @@ void net_thread() {
             }
         }
 
-        // Ping every 2 seconds
-        uint32_t now = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        uint32_t now2 = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now - last_ping > 2000 && g_peer_addr.sin_port != 0) {
-            last_ping = now;
+        if (now2 - last_ping > 2000 && g_peer_addr.sin_port != 0) {
+            last_ping = now2;
             MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
             sock_send(g_sock, g_peer_addr, &ph, sizeof(ph));
         }
@@ -328,9 +339,10 @@ void net_thread() {
     log("netplay: network thread stopped");
 }
 
-}  // namespace
+}  // namespace (anonymous)
 
-// --- public API ---
+// ---- public API (in nx::netplay) -------------------------------------------
+
 void start() {
     if (!sock_init()) {
         log("netplay: socket init failed");
@@ -347,15 +359,13 @@ void start() {
 
     g_host = (host_env && host_env[0] == '1');
     g_session_seed = gen_seed();
-    g_my_player = g_host ? 0 : -1;  // host is P1, client gets assigned on accept
+    g_my_player = g_host ? 0 : -1;
 
-    // Create socket
     g_sock = sock_create_udp();
     if (g_sock == INVALID_SOCK) {
         log("netplay: socket creation failed");
         return;
     }
-    // Host binds to fixed port for discovery; client uses ephemeral port
     uint16_t bind_port = g_host ? kPort : 0;
     if (!sock_bind(g_sock, bind_port)) {
         log("netplay: bind failed on port %u", bind_port);
@@ -368,15 +378,11 @@ void start() {
         g_host ? "hosting" : "joining", kPort, (unsigned long long)g_session_seed.load());
 
     if (g_host) {
-        // Host starts deterministic mode immediately with its seed
         det::start_session(g_session_seed.load());
-        // Enable broadcast discovery
         g_net_stop = false;
         g_net_thread = std::thread(net_thread);
-        // Broadcast presence every 2 seconds
         log("netplay: broadcasting for peers...");
     } else {
-        // Client: send join to host IP
         g_net_stop = false;
         g_net_thread = std::thread(net_thread);
 
@@ -398,16 +404,13 @@ void start() {
         jm.hdr.frame = 0;
         jm.seed = g_session_seed.load();
         std::snprintf(jm.name, sizeof(jm.name), "Player2");
-
-        // Client waits for accept before booting the game (so both use the same seed from frame 0).
-        // Re-send the join every 500 ms in case the first one arrives before the host is listening.
-        const uint64_t timeout_ns = 10'000'000'000ull;  // 10 seconds
-        const uint64_t resend_ns = 500'000'000ull;       // 500 ms between retries
-        uint64_t t0 = plat::monotonic_ns();
-        uint64_t last_send = 0;
         sock_send(g_sock, host_addr, &jm, sizeof(jm));
-        last_send = t0;
         log("netplay: sent join to %s", join_env);
+
+        const uint64_t timeout_ns = 15'000'000'000ull;
+        const uint64_t resend_ns = 500'000'000ull;
+        uint64_t t0 = plat::monotonic_ns();
+        uint64_t last_send = t0;
         while (!g_active.load() && plat::monotonic_ns() - t0 < timeout_ns) {
             uint64_t now = plat::monotonic_ns();
             if (now - last_send >= resend_ns) {
@@ -415,7 +418,7 @@ void start() {
                 last_send = now;
                 log("netplay: re-sent join to %s", join_env);
             }
-            plat::sleep_ns(10'000'000);  // 10 ms
+            plat::sleep_ns(10'000'000);
         }
         if (!g_active.load()) {
             log("netplay: timeout waiting for host accept");
@@ -423,9 +426,8 @@ void start() {
             if (g_net_thread.joinable()) g_net_thread.join();
             return;
         }
-        // Apply the session seed (host's seed) for deterministic mode
-        det::start_session(g_session_seed.load());
-        log("netplay: client accepted, deterministic mode on with seed %llu", (unsigned long long)g_session_seed.load());
+        log("netplay: client accepted, deterministic mode on with seed %llu",
+            (unsigned long long)g_session_seed.load());
     }
 }
 
@@ -436,7 +438,6 @@ bool active() {
 void on_frame() {
     if (!g_active.load()) return;
 
-    // Feed remote input to player 2 (if host) or player 1 (if client)
     int remote_player = g_host ? 1 : 0;
     uint64_t current_frame = g_frame.load();
 
@@ -454,11 +455,31 @@ void on_frame() {
         g_pending_inputs.erase(g_pending_inputs.begin());
     }
 
-    // Check for desync
     if (g_desync.load()) {
         log("netplay: desync detected, stopping");
         g_active = false;
     }
+}
+
+bool peer_ready() {
+    return g_peer_ready.load();
+}
+
+bool both_ready() {
+    return g_my_ready.load() && g_peer_ready.load();
+}
+
+void set_my_ready(bool ready, uint8_t character) {
+    g_my_ready = ready;
+    my_character = character;
+}
+
+uint8_t get_my_character() {
+    return my_character.load();
+}
+
+uint8_t get_peer_character() {
+    return peer_character.load();
 }
 
 }  // namespace nx::netplay
