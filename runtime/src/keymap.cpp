@@ -95,18 +95,20 @@ void set_defaults() {
     for (const Default& d : kDefaults) g_entries.push_back({d.sc, key_action_bind(d.a)});
 }
 
-// Player 2 defaults: IJKL for movement, U/O for A/B, Y/H for X/Y, N/M for L/R, ./, for ZL/ZR, ;/' for +/-.
+// Player 2 defaults: SAME as player 1 (WASD/arrows move, Space A, Shift B, J X, K Y, Q/E L/R,
+// Z/C ZL/ZR, Enter +, Esc -). This way both players have identical keyboard layouts.
 void set_defaults2() {
+    // Exact same defaults as player 1
     struct Default {
         uint32_t sc;
         KeyAction a;
     };
     static const Default kDefaults2[] = {
-        {79, KeyAction::Right},  {80, KeyAction::Left},  {82, KeyAction::Up},   {81, KeyAction::Down},  // arrows also work for P2
-        {12, KeyAction::Right},  {11, KeyAction::Left},  {18, KeyAction::Up},   {22, KeyAction::Down},  // I/J/K/L
-        {24, KeyAction::A},      {19, KeyAction::B},     {25, KeyAction::X},    {10, KeyAction::Y},     // U/O/Y/H
-        {17, KeyAction::L},      {21, KeyAction::R},     {55, KeyAction::ZL},   {54, KeyAction::ZR},    // N/M/./,
-        {51, KeyAction::Plus},   {52, KeyAction::Minus}, // ;/'
+        {80, KeyAction::Left},   {79, KeyAction::Right},  {82, KeyAction::Up},     {81, KeyAction::Down},
+        {4, KeyAction::Left},    {7, KeyAction::Right},   {26, KeyAction::Up},     {22, KeyAction::Down},
+        {44, KeyAction::A},      {225, KeyAction::B},     {229, KeyAction::B},     {13, KeyAction::X},
+        {14, KeyAction::Y},      {20, KeyAction::L},      {8, KeyAction::R},       {29, KeyAction::ZL},
+        {6, KeyAction::ZR},      {40, KeyAction::Plus},   {41, KeyAction::Minus},
     };
     g_entries2.clear();
     for (const Default& d : kDefaults2) g_entries2.push_back({d.sc, key_action_bind(d.a)});

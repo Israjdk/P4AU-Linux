@@ -46,6 +46,7 @@
 #include "platform.h"
 #include "debug_menu.h"
 #include "keymap.h"
+#include "netplay/netplay.h"
 
 namespace nx {
 void boot();
@@ -358,7 +359,9 @@ static void sample_input() {
     }
 
     // Keyboard player 1: keymap.txt
-    if (g_window && !nx::dbg::menu_visible()) {
+    // Skip if we're a LAN client (pad 0 is driven by host's remote inputs)
+    bool skip_p1_keyboard = nx::netplay::active() && nx::netplay::is_client();
+    if (!skip_p1_keyboard && g_window && !nx::dbg::menu_visible()) {
         const bool* k = SDL_GetKeyboardState(nullptr);
         for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
             if (!k[sc]) continue;

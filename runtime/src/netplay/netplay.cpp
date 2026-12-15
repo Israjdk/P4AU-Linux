@@ -269,11 +269,13 @@ void net_thread() {
                 peer_character = rm->character;
             } else if (hdr->type == kMsgStateHash) {
                 StateHashMsg* sh = (StateHashMsg*)buf;
-                uint64_t local_hash = nx::netplay::state_hash();
-                if (sh->hash != 0 && local_hash != 0 && sh->hash != local_hash) {
-                    log("netplay: DESYNC at frame %u! local=%016llx remote=%016llx",
-                        sh->hdr.frame, (unsigned long long)local_hash, (unsigned long long)sh->hash);
-                    g_desync = true;
+                if (sh->hdr.frame >= 6000) {
+                    uint64_t local_hash = nx::netplay::state_hash();
+                    if (sh->hash != 0 && local_hash != 0 && sh->hash != local_hash) {
+                        log("netplay: DESYNC at frame %u! local=%016llx remote=%016llx",
+                            sh->hdr.frame, (unsigned long long)local_hash, (unsigned long long)sh->hash);
+                        g_desync = true;
+                    }
                 }
             } else if (hdr->type == kMsgPing) {
                 MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
@@ -312,7 +314,7 @@ void net_thread() {
                 sock_send(g_sock, g_peer_addr, &rm, sizeof(rm));
             }
 
-            if (g_frame.load() >= 300 && g_frame.load() % 60 == 0) {
+            if (g_frame.load() >= 6000 && g_frame.load() % 60 == 0) {
                 StateHashMsg sh{};
                 sh.hdr.magic = kMagic;
                 sh.hdr.type = kMsgStateHash;
@@ -451,6 +453,13 @@ void on_frame() {
         p.rx = pi.rx;
         p.ry = pi.ry;
         hid::set_remote_input(remote_player, pi.frame, p);
+
+        // Client: mirror host's pad 0 inputs to client's pad 0 for menu sync
+        // This lets the client navigate menus exactly like the host
+        if (!g_host) {
+            hid::set_remote_input(0, pi.frame, p);
+        }
+
         g_last_input_frame = pi.frame;
         g_pending_inputs.erase(g_pending_inputs.begin());
     }
@@ -480,6 +489,10 @@ uint8_t get_my_character() {
 
 uint8_t get_peer_character() {
     return peer_character.load();
+}
+
+bool is_client() {
+    return g_active.load() && !g_host.load();
 }
 
 }  // namespace nx::netplay

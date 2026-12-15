@@ -33,7 +33,7 @@ for i in "${!USERS[@]}"; do
     echo "  $((i+1))) ${USERS[$i]}"
 done
 echo ""
-read -p "Elige usuario [1-${#USERS[@]}]: " USER_CHOICE
+read -p "Elige tu usuario [1-${#USERS[@]}]: " USER_CHOICE
 USER_CHOICE="${USER_CHOICE:-1}"
 if ! [[ "$USER_CHOICE" =~ ^[0-9]+$ ]] || [ "$USER_CHOICE" -lt 1 ] || [ "$USER_CHOICE" -gt "${#USERS[@]}" ]; then
     USER_CHOICE=1
@@ -61,7 +61,9 @@ case "$MODE" in
     2)
         echo ""
         echo "Hosteando LAN en puerto $DEFAULT_PORT..."
-        echo "Esperando a que un cliente se una (otra máquina o esta misma en otra terminal)..."
+        echo "  Tu usuario: $USER_NAME (NX_USER=$NX_USER)"
+        echo "  (El cliente debe usar un usuario DIFERENTE para evitar conflictos de guardado)"
+        echo "Esperando a que un cliente se una..."
         echo ""
         export NX_NET_HOST=1
         ;;
@@ -71,6 +73,9 @@ case "$MODE" in
         HOST_IP="${HOST_IP:-$DEFAULT_IP}"
         echo ""
         echo "Uniéndose a $HOST_IP:$DEFAULT_PORT..."
+        echo "  Tu usuario: $USER_NAME (NX_USER=$NX_USER)"
+        echo "  (Debe ser DIFERENTE al usuario del host para evitar conflictos de guardado)"
+        echo ""
         export NX_NET_JOIN="$HOST_IP"
         ;;
     *)
@@ -83,7 +88,7 @@ echo ""
 echo "Lanzando P4AU..."
 echo "  Ejecutable: $EXE"
 echo "  Datos:      $DATA_ROOT"
-echo "  Usuario:    $USER_NAME"
+echo "  Usuario:    $USER_NAME (NX_USER=$NX_USER)"
 echo "  Modo:       $([ "$MODE" = "1" ] && echo "offline" || ([ "$MODE" = "2" ] && echo "host LAN" || echo "cliente LAN"))"
 echo ""
 

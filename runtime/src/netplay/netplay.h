@@ -29,4 +29,7 @@ uint8_t get_my_character();
 // Selected character index (0..7) for the peer.
 uint8_t get_peer_character();
 
+// Whether this instance is a LAN client (not host). Used by platform to disable local keyboard for pad 0.
+bool is_client();
+
 }  // namespace nx::netplay
