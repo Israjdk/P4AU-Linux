@@ -22,6 +22,9 @@ UserInfo user_create();
 // The user the game boots into: NX_USER=<n> (1 = the first), else the last one opened, else the first.
 UserInfo user_boot();
 void user_opened(uint64_t lo, uint64_t hi);  // remember it as the last opened user
+// Renames a user in users.txt (31 characters at most, the Switch's limit). The game reads the nickname on every
+// GetProfile, so a rename shows up without a restart. False when the uid is unknown.
+bool user_rename(uint64_t lo, uint64_t hi, const std::string& nickname);
 UserInfo user_last_opened();
 // The save folder of a user, relative to the data root's "user" folder: "save" for the first user (the one every
 // earlier version used), "save_<uid hex>" for the others.

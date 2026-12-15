@@ -151,12 +151,12 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
                 const auto& in = st->in.back();
                 uint32_t ui = in.size() >= 4 ? uint32_t(in[0] | in[1] << 8 | in[2] << 16 | uint32_t(in[3]) << 24) : 0;
                 UserInfo u;
-                if (ui == 1 || ui == 5) {  // UserCreator / UserCreatorForStarter
+                if (ui == 1 || ui == 3 || ui == 5) {  // UserCreator / UserCreatorForApplication / UserCreatorForStarter
                     u = user_create();
-                    log("am: playerSelect UserCreator -> %s", u.valid() ? u.nickname.c_str() : "no room (8 users)");
-                } else if (ui == 0) {  // UserSelector
+                    log("am: playerSelect UserCreator (UiMode %u) -> %s", ui, u.valid() ? u.nickname.c_str() : "no room (8 users)");
+                } else if (ui == 0 || ui == 2) {  // UserSelector / AccountPicker
                     u = user_last_opened();
-                    log("am: playerSelect UserSelector -> %s", u.nickname.c_str());
+                    log("am: playerSelect UserSelector/AccountPicker (UiMode %u) -> %s", ui, u.nickname.c_str());
                 } else {
                     log("am: playerSelect UiMode %u not handled", ui);
                 }

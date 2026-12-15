@@ -287,8 +287,11 @@ bool File::parse_moov(std::string& error) {
         Track t;
         Tables tb;
         auto tk = children(trak.p, trak.end);
-        if (const Box* edts = find(tk, fourcc("edts")))
-            if (const Box* elst = find(children(edts->p, edts->end), fourcc("elst")); elst && elst->end - elst->p >= 8) {
+        if (const Box* edts = find(tk, fourcc("edts"))) {
+            // Named, not a temporary: find() would return a pointer into children(...)'s temporary vector,
+            // dangling after the full expression (crashed with a null read on Linux).
+            auto edts_kids = children(edts->p, edts->end);
+            if (const Box* elst = find(edts_kids, fourcc("elst")); elst && elst->end - elst->p >= 8) {
                 const uint8_t* q = elst->p;
                 const bool v1 = q[0] == 1;
                 const uint32_t n = be32(q + 4);
@@ -302,6 +305,7 @@ bool File::parse_moov(std::string& error) {
                     }
                 }
             }
+        }
         const Box* mdia = find(tk, fourcc("mdia"));
         if (!mdia) continue;
         auto md = children(mdia->p, mdia->end);
@@ -316,7 +320,8 @@ bool File::parse_moov(std::string& error) {
         if (const Box* h = find(md, fourcc("hdlr")); h && h->end - h->p >= 12) handler = be32(h->p + 8);
         const Box* minf = find(md, fourcc("minf"));
         if (!minf) continue;
-        const Box* stbl = find(children(minf->p, minf->end), fourcc("stbl"));
+        auto minf_kids = children(minf->p, minf->end);  // named: find() into the temporary would dangle
+        const Box* stbl = find(minf_kids, fourcc("stbl"));
         if (!stbl) continue;
         parse_stbl(t, tb, stbl->p, stbl->end);
         build_samples(t, tb);

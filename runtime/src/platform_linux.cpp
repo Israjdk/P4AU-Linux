@@ -44,6 +44,8 @@
 
 #include "kernel.h"
 #include "platform.h"
+#include "debug_menu.h"
+#include "keymap.h"
 
 namespace nx {
 void boot();
@@ -86,6 +88,7 @@ std::atomic<uint32_t> g_pixel_w{0}, g_pixel_h{0};
 
 std::mutex g_pad_lock;
 PadState g_pad;
+PadState g_pad2;
 
 }  // namespace
 
@@ -272,25 +275,25 @@ float default_render_scale() { return 1.0f; }
 
 // ---- input: first SDL gamepad + keyboard (sampled on the main thread) -----------------------------------------
 
+static SDL_Gamepad* pad1 = nullptr;
+static SDL_Gamepad* pad2 = nullptr;
+
 static void sample_input() {
-    PadState p;
-    static SDL_Gamepad* pad = nullptr;
-    if (!pad) {
+    PadState p1, p2;
+
+    // Player 1 gamepad (index 0)
+    if (!pad1) {
         int n = 0;
         SDL_JoystickID* ids = SDL_GetGamepads(&n);
-        if (ids && n > 0) pad = SDL_OpenGamepad(ids[0]);
+        if (ids && n > 0) pad1 = SDL_OpenGamepad(ids[0]);
         SDL_free(ids);
     }
-    if (pad && !SDL_GamepadConnected(pad)) {
-        SDL_CloseGamepad(pad);
-        pad = nullptr;
+    if (pad1 && !SDL_GamepadConnected(pad1)) {
+        SDL_CloseGamepad(pad1);
+        pad1 = nullptr;
     }
-    if (pad) {
-        // SDL names buttons by position (south/east/...); Nintendo's A is the east button, B the south one.
-        struct Map {
-            SDL_GamepadButton b;
-            uint64_t bit;
-        };
+    if (pad1) {
+        struct Map { SDL_GamepadButton b; uint64_t bit; };
         static const Map map[] = {
             {SDL_GAMEPAD_BUTTON_EAST, kA},           {SDL_GAMEPAD_BUTTON_SOUTH, kB},
             {SDL_GAMEPAD_BUTTON_NORTH, kX},          {SDL_GAMEPAD_BUTTON_WEST, kY},
@@ -301,40 +304,88 @@ static void sample_input() {
             {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
         };
         for (const Map& m : map)
-            if (SDL_GetGamepadButton(pad, m.b)) p.buttons |= m.bit;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) p.buttons |= kZL;
-        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) p.buttons |= kZR;
+            if (SDL_GetGamepadButton(pad1, m.b)) p1.buttons |= m.bit;
+        if (SDL_GetGamepadAxis(pad1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) p1.buttons |= kZL;
+        if (SDL_GetGamepadAxis(pad1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) p1.buttons |= kZR;
         auto axis = [&](SDL_GamepadAxis a, bool invert) {
-            int v = SDL_GetGamepadAxis(pad, a);
+            int v = SDL_GetGamepadAxis(pad1, a);
             if (v > -7849 && v < 7849) return 0;
             v = std::clamp(v, -kStickMax, kStickMax);
             return invert ? -v : v;
         };
-        p.lx = axis(SDL_GAMEPAD_AXIS_LEFTX, false);
-        p.ly = axis(SDL_GAMEPAD_AXIS_LEFTY, true);  // SDL: down is positive; Horizon: up is positive
-        p.rx = axis(SDL_GAMEPAD_AXIS_RIGHTX, false);
-        p.ry = axis(SDL_GAMEPAD_AXIS_RIGHTY, true);
+        p1.lx = axis(SDL_GAMEPAD_AXIS_LEFTX, false);
+        p1.ly = axis(SDL_GAMEPAD_AXIS_LEFTY, true);
+        p1.rx = axis(SDL_GAMEPAD_AXIS_RIGHTX, false);
+        p1.ry = axis(SDL_GAMEPAD_AXIS_RIGHTY, true);
     }
-    // Keyboard: WASD / arrows move, Space A, Shift B (run), J X, K Y, Q/E L/R, Z/C ZL/ZR, Enter +, Esc -.
-    if (g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS)) {
+
+    // Player 2 gamepad (index 1)
+    if (!pad2) {
+        int n = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&n);
+        if (ids && n > 1) pad2 = SDL_OpenGamepad(ids[1]);
+        SDL_free(ids);
+    }
+    if (pad2 && !SDL_GamepadConnected(pad2)) {
+        SDL_CloseGamepad(pad2);
+        pad2 = nullptr;
+    }
+    if (pad2) {
+        struct Map { SDL_GamepadButton b; uint64_t bit; };
+        static const Map map[] = {
+            {SDL_GAMEPAD_BUTTON_EAST, kA},           {SDL_GAMEPAD_BUTTON_SOUTH, kB},
+            {SDL_GAMEPAD_BUTTON_NORTH, kX},          {SDL_GAMEPAD_BUTTON_WEST, kY},
+            {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL},  {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR},
+            {SDL_GAMEPAD_BUTTON_START, kPlus},       {SDL_GAMEPAD_BUTTON_BACK, kMinus},
+            {SDL_GAMEPAD_BUTTON_LEFT_STICK, kStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kStickR},
+            {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},   {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp},
+            {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
+        };
+        for (const Map& m : map)
+            if (SDL_GetGamepadButton(pad2, m.b)) p2.buttons |= m.bit;
+        if (SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 12000) p2.buttons |= kZL;
+        if (SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 12000) p2.buttons |= kZR;
+        auto axis = [&](SDL_GamepadAxis a, bool invert) {
+            int v = SDL_GetGamepadAxis(pad2, a);
+            if (v > -7849 && v < 7849) return 0;
+            v = std::clamp(v, -kStickMax, kStickMax);
+            return invert ? -v : v;
+        };
+        p2.lx = axis(SDL_GAMEPAD_AXIS_LEFTX, false);
+        p2.ly = axis(SDL_GAMEPAD_AXIS_LEFTY, true);
+        p2.rx = axis(SDL_GAMEPAD_AXIS_RIGHTX, false);
+        p2.ry = axis(SDL_GAMEPAD_AXIS_RIGHTY, true);
+    }
+
+    // Keyboard player 1: keymap.txt
+    if (g_window && !nx::dbg::menu_visible()) {
         const bool* k = SDL_GetKeyboardState(nullptr);
-        if (k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT]) p.lx = -kStickMax, p.buttons |= kLeft;
-        if (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) p.lx = kStickMax, p.buttons |= kRight;
-        if (k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP]) p.ly = kStickMax, p.buttons |= kUp;
-        if (k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN]) p.ly = -kStickMax, p.buttons |= kDown;
-        if (k[SDL_SCANCODE_SPACE]) p.buttons |= kA;
-        if (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) p.buttons |= kB;
-        if (k[SDL_SCANCODE_J]) p.buttons |= kX;
-        if (k[SDL_SCANCODE_K]) p.buttons |= kY;
-        if (k[SDL_SCANCODE_Q]) p.buttons |= kL;
-        if (k[SDL_SCANCODE_E]) p.buttons |= kR;
-        if (k[SDL_SCANCODE_Z]) p.buttons |= kZL;
-        if (k[SDL_SCANCODE_C]) p.buttons |= kZR;
-        if (k[SDL_SCANCODE_RETURN]) p.buttons |= kPlus;
-        if (k[SDL_SCANCODE_ESCAPE]) p.buttons |= kMinus;
+        for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
+            if (!k[sc]) continue;
+            nx::KeyBind b = nx::keymap_bind_for(sc);
+            p1.buttons |= b.bit;
+            if (b.axis == 1) p1.lx = b.value;
+            else if (b.axis == 2) p1.ly = b.value;
+        }
     }
-    std::lock_guard lk(g_pad_lock);
-    g_pad = p;
+
+    // Keyboard player 2: keymap2.txt
+    if (g_window && !nx::dbg::menu_visible()) {
+        const bool* k = SDL_GetKeyboardState(nullptr);
+        for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
+            if (!k[sc]) continue;
+            nx::KeyBind b = nx::keymap2_bind_for(sc);
+            p2.buttons |= b.bit;
+            if (b.axis == 1) p2.lx = b.value;
+            else if (b.axis == 2) p2.ly = b.value;
+        }
+    }
+
+    {
+        std::lock_guard lk(g_pad_lock);
+        g_pad = p1;
+        g_pad2 = p2;
+    }
 }
 
 void read_pad(PadState& p) {
@@ -347,6 +398,17 @@ void read_pad(PadState& p) {
         if (g_pad.ry) p.ry = g_pad.ry;
     }
     input_script(p);
+}
+
+bool read_pad2(PadState& p) {
+    std::lock_guard lk(g_pad_lock);
+    p.buttons |= g_pad2.buttons;
+    if (g_pad2.lx) p.lx = g_pad2.lx;
+    if (g_pad2.ly) p.ly = g_pad2.ly;
+    if (g_pad2.rx) p.rx = g_pad2.rx;
+    if (g_pad2.ry) p.ry = g_pad2.ry;
+    input_script(p, 1);  // NX_INPUT_SCRIPT_P2
+    return (g_pad2.buttons || g_pad2.lx || g_pad2.ly || g_pad2.rx || g_pad2.ry);
 }
 
 // ---- audio: SDL3 stream, s16 stereo 48 kHz, fed from the queue of submitted buffers ----------------------------
@@ -529,6 +591,20 @@ int main() {
 
     nx::plat::start_memory_guard();  // before anything can grow: a leak must never freeze the machine
 
+    // The player's keyboard layout (F1 menu, keymap.txt): the historical WASD/arrows layout when the file is absent.
+    const std::string keymap_path = nx::plat::data_root() + "/keymap.txt";
+    nx::keymap_reset_defaults();
+    bool keymap_loaded = nx::keymap_load(keymap_path);
+    nx::log("keymap: %s (%zu bindings, %s)", keymap_path.c_str(), nx::keymap_entries().size(),
+            keymap_loaded ? "keymap.txt" : "defaults");
+
+    // Player 2 keyboard layout (keymap2.txt): IJKL/arrows move, U= A, O= B, Y= X, H= Y, N= L, M= R, .= ZL, ,= ZR, ;= +, '= -.
+    const std::string keymap2_path = nx::plat::data_root() + "/keymap2.txt";
+    nx::keymap2_reset_defaults();
+    bool keymap2_loaded = nx::keymap2_load(keymap2_path);
+    nx::log("keymap2: %s (%zu bindings, %s)", keymap2_path.c_str(), nx::keymap2_entries().size(),
+            keymap2_loaded ? "keymap2.txt" : "defaults");
+
     // The game on its own thread, with a big stack (recompiled calls nest deeply); the main thread keeps the event
     // loop.
     nx::plat::start_thread([](void*) { game_thread(); nx::plat::exit_process(0); }, nullptr, 64ull << 20);
@@ -537,25 +613,31 @@ int main() {
     for (;;) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (nx::dbg::menu_event(e)) continue;  // the F1 menu's own window
             switch (e.type) {
             case SDL_EVENT_QUIT:
                 nx::log("platform: quit requested (window closed)");
                 exit_process(0);
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_HIDDEN:
-                g_minimized = true;
+                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) g_minimized = true;
                 break;
             case SDL_EVENT_WINDOW_RESTORED:
             case SDL_EVENT_WINDOW_SHOWN:
-                g_minimized = false;
+                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) g_minimized = false;
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 g_pixel_w = uint32_t(e.window.data1), g_pixel_h = uint32_t(e.window.data2);
                 break;
             case SDL_EVENT_KEY_DOWN:
-                if ((e.key.scancode == SDL_SCANCODE_F11 ||
-                     (e.key.scancode == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT))) && g_window)
+                if (e.key.scancode == SDL_SCANCODE_F1 && !e.key.repeat && g_window &&
+                    e.key.windowID == SDL_GetWindowID(g_window)) {
+                    nx::dbg::menu_toggle();
+                } else if ((e.key.scancode == SDL_SCANCODE_F11 ||
+                            (e.key.scancode == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT))) &&
+                           g_window && e.key.windowID == SDL_GetWindowID(g_window)) {
                     SDL_SetWindowFullscreen(g_window, !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN));
+                }
                 break;
             default:
                 break;
@@ -568,6 +650,7 @@ int main() {
         }
         for (auto& fn : work) fn();
         sample_input();
+        nx::dbg::menu_poll();
         SDL_Delay(2);
     }
 }

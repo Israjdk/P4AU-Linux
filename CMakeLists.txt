@@ -61,6 +61,9 @@ if(NX_TESTS AND NOT ANDROID)
     add_executable(astc_test tests/astc_test.cpp runtime/src/nvn/nvn_astc.cpp)
     target_include_directories(astc_test PRIVATE runtime/src/nvn)
     add_test(NAME astc COMMAND astc_test --selftest)
+    add_executable(keymap_test tests/keymap_test.cpp runtime/src/keymap.cpp)
+    target_include_directories(keymap_test PRIVATE runtime/src)
+    add_test(NAME keymap COMMAND keymap_test)
     add_executable(shader_cache_test tests/shader_cache_test.cpp runtime/src/nvn/nvn_shaders.cpp
                    runtime/src/nvn/nvn_spirv_reflect.cpp)
     target_compile_definitions(shader_cache_test PRIVATE NX_SHADERS_STANDALONE)
@@ -139,6 +142,8 @@ set(NX_RUNTIME_SOURCES
     runtime/src/mp4_demux.cpp
     runtime/src/hle_opus.cpp
     runtime/src/input_script.cpp
+    runtime/src/keymap.cpp
+    runtime/src/debug_menu.cpp
     runtime/src/touch_layout.cpp
     runtime/src/perf_hint.cpp
     runtime/src/frame_stats.cpp
@@ -253,7 +258,7 @@ elseif(APPLE)
     find_package(SDL3 REQUIRED CONFIG)
     find_path(NX_VULKAN_INCLUDE vulkan/vulkan.h HINTS /opt/homebrew/include /usr/local/include)
     add_executable(${NX_GAME} ${NX_RUNTIME_SOURCES} runtime/src/platform_mac.cpp runtime/src/memguard_mac.cpp)
-    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_GAME_DIR}" "${NX_VULKAN_INCLUDE}")
+    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_IMPORTER_DIR}" "${NX_GAME_DIR}" "${NX_VULKAN_INCLUDE}")
     target_link_libraries(${NX_GAME} PRIVATE game_main game_sdk SDL3::SDL3)
     target_compile_options(${NX_GAME} PRIVATE -fvisibility=hidden)
     # The executable loads near 0x1_0000_0000, below the guest ranges (0x40_0000_0000 and up). The game runs on its
@@ -265,7 +270,7 @@ elseif(UNIX)
     find_package(Threads REQUIRED)
     find_path(NX_VULKAN_INCLUDE vulkan/vulkan.h HINTS "${NX_VULKAN_SDK}/include" /usr/include /usr/local/include)
     add_executable(${NX_GAME} ${NX_RUNTIME_SOURCES} runtime/src/platform_linux.cpp runtime/src/memguard_linux.cpp)
-    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_GAME_DIR}" "${NX_VULKAN_INCLUDE}")
+    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_IMPORTER_DIR}" "${NX_GAME_DIR}" "${NX_VULKAN_INCLUDE}")
     target_link_libraries(${NX_GAME} PRIVATE game_main game_sdk SDL3::SDL3 Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(${NX_GAME} PRIVATE -fvisibility=hidden -march=x86-64-v3 -ffp-contract=off)
     # The executable (PIE) loads near 0x55_5555_0000_0000, far above the guest ranges (0x40_0000_0000 and up). The
@@ -304,6 +309,31 @@ if(EXISTS "${NX_OPUS_DIR}/CMakeLists.txt")
     add_subdirectory("${NX_OPUS_DIR}" "${CMAKE_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
     target_link_libraries(${NX_GAME} PRIVATE opus)
     target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_OPUS)
+endif()
+
+# FFmpeg (LGPL/GPL) for software movie decoding on PC/Linux (H.264/AAC in P4AU's MP4 films).
+# The system FFmpeg dev packages provide libavcodec, libavformat, libavutil, libswscale, libswresample.
+if(NOT ANDROID)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(FFMPEG QUIET libavcodec libavformat libavutil libswscale libswresample)
+        if(FFMPEG_FOUND)
+            # FFmpeg libraries need correct link order to resolve circular deps:
+            # avformat -> avcodec -> avutil, swresample -> avutil
+            # swscale -> avutil
+            target_link_libraries(${NX_GAME} PRIVATE
+                avformat avcodec swscale swresample avutil
+                avcodec avutil swresample avutil
+            )
+            target_include_directories(${NX_GAME} PRIVATE ${FFMPEG_INCLUDE_DIRS})
+            target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_FFMPEG)
+            message(STATUS "FFmpeg found: avformat avcodec swscale swresample avutil")
+        else()
+            message(WARNING "FFmpeg dev packages not found (libavcodec-dev etc.): movie decoding will be black frames")
+        endif()
+    else()
+        message(WARNING "pkg-config not found: cannot locate FFmpeg")
+    endif()
 endif()
 
 # P4AU import on the phone (games/p4au/import, ImportActivity)

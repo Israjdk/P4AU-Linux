@@ -363,3 +363,84 @@ compilan; en PC arranca a 60 fps (`runs/p5rfix1`). Sin probar en la tablet.
 - **Prevención de interbloqueo recursivo**: sustituido `std::mutex g_fs` por `std::recursive_mutex g_fs` en `runtime/src/hle_fs.cpp`.
 - **Compatibilidad Windows PC para lector de imágenes NSP**: añadido include de `win_compat` (`sys/statvfs.h`) y directiva de inclusión de `NX_IMPORTER_DIR` en `CMakeLists.txt`.
 - **Exportación segura de depuración**: integración de `LogProvider` en manifest y lanzador.
+
+### 2026-12-15: Menú debug F1 en Linux (usuario + teclado)
+
+- **F1** abre una **ventana propia** (SDL3) sobre el juego, con dos pestañas: **USUARIO** y **TECLADO**. El juego sigue
+  corriendo detrás; mientras el menú está abierto, el teclado no alimenta el pad. F1 (o CERRAR) cierra y devuelve el
+  foco a la ventana del juego.
+- **USUARIO**: lista los usuarios de `users.txt` y deja editar el nombre del elegido (31 caracteres, el límite de
+  Switch). Se guarda con `user_rename()` (`runtime/src/users.cpp`) y el juego lo ve en la siguiente llamada a
+  `GetProfile`, sin reiniciar.
+- **TECLADO**: una fila por acción del pad (A, B, X, Y, L, R, ZL, ZR, +, -, d-pad y stick). `CAMBIAR` captura la
+  siguiente tecla; el rebind **sustituye** las teclas anteriores de esa acción y le quita la tecla a cualquier otra.
+  Se guarda al instante en `private/p4au/keymap.txt`, formato `<TECLA>=<ACCIÓN>` (p. ej. `SPACE=A`, `W=UP`).
+- El mapa por defecto es exactamente el que estaba hardcodeado en `runtime/src/platform_linux.cpp` (WASD/flechas,
+  Espacio A, Shift B, J X, K Y, Q/E L/R, Z/C ZL/ZR, Enter +, Esc -). `sample_input()` recorre `keymap_bind_for()`;
+  sin `keymap.txt` (o si la primera prueba sale mal) todo sigue igual que antes, y `POR DEFECTO` lo restaura.
+- Archivos nuevos: `runtime/src/keymap.{h,cpp}` (+ `tests/keymap_test.cpp`, `ctest -R keymap`),
+  `runtime/src/debug_menu.{h,cpp}` y `runtime/src/debug_font.h` (generado por `games/p4au/tools/gen_debug_font.py`
+  desde font8x8, dominio público; sin dependencias de fuentes en tiempo de ejecución).
+- Prueba sin pantalla: `NX_DEBUG_MENU_AUTO=1 NX_DEBUG_MENU_DUMP=<dir>` abre el menú y vuelca las dos pestañas como
+  `menu_user.ppm` / `menu_keys.ppm` (convertir con `tools/frames.py png`). Con ventana: `F1`, clic en las pestañas.
+- Solo Linux de momento: Android/Windows/macOS compilan los stubs de `debug_menu.cpp` y no usan aún `keymap.txt`.
+
+### 2026-12-15: Decodificación de película H.264/AAC en PC (FFmpeg)
+
+- La intro de P4U2 (MP4 con video `video/avc` 1280×720 + audio `audio/mp4a-latm` 48 kHz stereo) se veía negra en PC
+  por falta de decodificador H.264 host (en Android usa `AMediaCodec`).
+- Añadido backend software FFmpeg en `runtime/src/hle_movie.cpp` (guarded by `NX_HAVE_FFMPEG`, detectado vía
+  `pkg-config` en CMake): `avcodec` para `h264`/`aac`, `swscale` para conversión a NV12 tight, `swresample` para
+  resampleo de audio a s16 interleaved.
+- La decodificación es síncrona: `DecoderSendInputBufferForDecode` encola paquetes y llama a `pump_ffmpeg()`,
+  `DecoderAcquireOutputBufferIndex` drena si hace falta. El hilo guest de pump (el mismo que usa Android, cada 2 ms)
+  señala `kOutputAvailable`/`kInputAvailable` y despierta el vídeo cuando vence su PTS.
+- **Ritmo por PTS**: FFmpeg decodifica más rápido que tiempo real y el reproductor del juego pedía todos los cuadros
+  seguidos (el vídeo iba ~2× rápido respecto al audio). En PC los cuadros de vídeo se entregan según su PTS
+  (microsegundos, `time_base` del decoder = 1/1000000) tomando como origen el primer cuadro mostrado; el acceso a un
+  cuadro futuro devuelve `kTryAgain` sin bloquear el hilo (que también atiende el audio) y el hilo de pump avisa al
+  vencer. El audio no se pacing: lo consume el juego a su ritmo (~47 cuadros/s).
+- El último cuadro se retiene hasta que FFmpeg reporta EOF para marcarlo con `kEndOfStream` (como `MediaCodec`), y la
+  cola de paquetes cuenta en el control de flujo (`kMaxBacklog`) para no acumular la película entera.
+- Verificado: intro completa (125 s de ejecución, 95 s de película): 2847 cuadros de vídeo a 30 fps (intervalo medio
+  33.37 ms), 4452 paquetes de audio a ~47/s, `decoder stopped` en el frame 6076 y vuelta al título sin pantalla negra.
+  Volcado de frames: NV12 de 1382400 bytes = 1280×720×1.5, contenido real y transición final. `ctest` 4/4.
+- Dependencias: `libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample` (paquetes dev del sistema).
+
+### 2026-12-15: Soporte multiusuario / guardado (playerSelect applet)
+
+- `GetUserCount` ya devuelve `users_all().size()` (antes hardcodeado a 1).
+- `playerSelect` (applet 0x10) ahora maneja todos los `UiMode` documentados en Switchbrew:
+  - 0 = UserSelector → devuelve `user_last_opened()`
+  - 1 = UserCreator → `user_create()`
+  - 2 = AccountPicker → igual que UserSelector (permite crear/seleccionar)
+  - 3 = UserCreatorForApplication → `user_create()`
+  - 5 = UserCreatorForStarter → `user_create()`
+- `EnsureSaveData` usa `save_dir_of()` que resuelve `user/save` (primer usuario) o `user/save_<uid>` (demás) según el
+  UID que pase el juego. El applet `playerSelect` (0x10) ya no cae en el stub genérico de applet no emulado.
+- Verificado en Linux con `NX_USER=2`: `account: preselected user Player2`, `fs: EnsureSaveData ->
+  private/p4au/user/save_4e584855534552310000000000000002` y `fs: mounted save: -> ...` (carpeta propia separada de
+  `user/save` del primer usuario). El flujo de "Add New User"/selección de usuario ya estaba comprobado en
+  `docs/nvn/DEBUG-2.md` (#94).
+
+### 2026-12-15: Multijugador LAN (red local) + Launcher
+
+- **Launcher interactivo** (`games/p4au/tools/launcher.sh`): menú en terminal para elegir usuario (users.txt), modo
+  (offline / host LAN / unirse a LAN), IP y puerto del host. Guarda usuarios nuevos en users.txt y lanza el juego con
+  las variables de entorno correctas (`NX_DATA_ROOT`, `NX_USER`, `NX_NET_HOST`, `NX_NET_JOIN`).
+- **Segundo teclado para P2** (`keymap2.txt`, pestaña "TECLADO P2" en el menú F1): remapeo independiente para player 2
+  en el mismo teclado (defaults: IJKL/arrows mueven, U=A, O=B, Y=X, H=Y, N=L, M=R, .=ZL, ,=ZR, ;=+, '=-).
+- **Segundo gamepad**: `read_pad2()` en `platform_linux.cpp` detecta el gamepad SDL índice 1 para player 2.
+- **LAN netplay** (`runtime/src/netplay/netplay.cpp`): implementación completa UDP lockstep:
+  - Host (`NX_NET_HOST=1`) escucha en puerto 27015 y acepta clientes.
+  - Cliente (`NX_NET_JOIN=<IP>`) se conecta, handshake con intercambio de seed, cliente reenvía join cada 500 ms
+    hasta recibir accept.
+  - Modo determinista (seed compartida desde frame 0, `det::start_session`) para sincronización perfecta.
+  - Intercambio de inputs frame-a-frame: host alimenta input remoto de P2, cliente alimenta input remoto de P1.
+  - Detección de desync por hash de estado cada 60 frames (después de frame 300 para permitir carga de batalla).
+  - Verificado en localhost: host + cliente conectados, misma seed, 30+ segundos sin desincronización.
+- Uso LAN real:
+  - Host: `bash games/p4au/tools/launcher.sh` → opción 2 (o `NX_NET_HOST=1 ./private/p4au/build/p4au`)
+  - Cliente: `bash games/p4au/tools/launcher.sh` → opción 3, IP del host (o `NX_NET_JOIN=192.168.1.XX ./private/p4au/build/p4au`)
+  - Puerto UDP 27015 abierto en firewall del host.
+- Pendientes: test `shader_cache`, CI/CD, README, etc.

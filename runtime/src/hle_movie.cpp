@@ -33,6 +33,17 @@
 #if defined(__ANDROID__)
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#elif defined(NX_HAVE_FFMPEG)
+// FFmpeg software decoder for PC/Linux: H.264 (video/avc) + AAC (audio/mp4a-latm).
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/opt.h>
+#include <libavutil/channel_layout.h>
+#include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+}
 #endif
 
 #include <nx/runtime.h>
@@ -219,6 +230,24 @@ struct Decoder {
     bool eos_sent = false;   // the game's end of stream went to the codec
     bool codec_eos = false;  // the end-of-stream picture came out
     bool sw_fallback = false;
+#elif defined(NX_HAVE_FFMPEG)
+    // FFmpeg software decoder (PC/Linux)
+    AVCodecContext* avctx = nullptr;
+    AVFrame* avframe = nullptr;
+    AVPacket* avpkt = nullptr;
+    SwsContext* sws = nullptr;  // for video: scale/convert to tight NV12
+    SwrContext* swr = nullptr;  // for audio: resample to s16 interleaved
+    std::deque<std::pair<std::vector<uint8_t>, int64_t>> pkt_queue;  // (data, pts)
+    bool eos_sent = false;
+    bool codec_eos = false;
+    // Video frames are released to the game by their PTS, so the picture follows the audio (PC decode is faster
+    // than real time while the game's feeder pulls pictures as fast as it can).
+    bool pace_ref_set = false;
+    bool pace_waiting = false;  // Acquire refused a future picture; the pump thread signals its event when due
+    uint64_t pace_ref_ns = 0;
+    int64_t pace_ref_pts = 0;
+    AVFrame* eos_hold = nullptr;  // last decoded frame, held until EOF so it carries kEndOfStream
+    bool has_eos_hold = false;
 #endif
 
     // CriVpdSwitch puts its UV texture right after width x height bytes of Y, whatever offsets we report: rows of
@@ -251,6 +280,16 @@ struct Decoder {
 #if defined(__ANDROID__)
         to_codec.clear();
         eos_sent = codec_eos = false;
+#endif
+#if defined(NX_HAVE_FFMPEG)
+        pkt_queue.clear();
+        eos_sent = codec_eos = false;
+        pace_ref_set = false;
+        pace_waiting = false;
+        pace_ref_ns = pace_ref_pts = 0;
+        if (eos_hold) av_frame_unref(eos_hold);
+        has_eos_hold = false;
+        if (avctx) avcodec_flush_buffers(avctx);
 #endif
     }
 };
@@ -456,6 +495,225 @@ AMediaCodec* make_codec(const Decoder& d, bool force_sw) {
 }
 #endif
 
+#if defined(NX_HAVE_FFMPEG)
+// FFmpeg software decoder for PC/Linux
+static bool ffmpeg_init_avctx(Decoder& d) {
+    const char* codec_name = nullptr;
+    if (d.mime == "video/avc" || d.mime == "video/h264") codec_name = "h264";
+    else if (d.mime == "audio/mp4a-latm" || d.mime == "audio/aac") codec_name = "aac";
+    else if (d.mime.empty()) codec_name = "vp9";  // P5R's CRI
+    else return false;
+
+    const AVCodec* codec = avcodec_find_decoder_by_name(codec_name);
+    if (!codec) {
+        log("movie: FFmpeg decoder %s not found", codec_name);
+        return false;
+    }
+
+    d.avctx = avcodec_alloc_context3(codec);
+    if (!d.avctx) return false;
+
+    if (d.audio) {
+        d.avctx->sample_rate = d.sample_rate;
+        d.avctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+        if (d.channels == 1) d.avctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+        else if (d.channels > 2) d.avctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_SURROUND;
+        d.avctx->sample_fmt = AV_SAMPLE_FMT_S16;
+        if (!d.csd0.empty()) {
+            d.avctx->extradata = (uint8_t*)av_malloc(d.csd0.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+            d.avctx->extradata_size = d.csd0.size();
+            std::memcpy(d.avctx->extradata, d.csd0.data(), d.csd0.size());
+        }
+    } else {
+        d.avctx->width = d.width;
+        d.avctx->height = d.height;
+        d.avctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        if (!d.csd0.empty()) {
+            d.avctx->extradata = (uint8_t*)av_malloc(d.csd0.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+            d.avctx->extradata_size = d.csd0.size();
+            std::memcpy(d.avctx->extradata, d.csd0.data(), d.csd0.size());
+        }
+        if (!d.csd1.empty()) {
+            // For H.264, csd0=SPS, csd1=PPS; FFmpeg expects both in extradata
+            size_t old = d.avctx->extradata_size;
+            d.avctx->extradata = (uint8_t*)av_realloc(d.avctx->extradata, old + d.csd1.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+            std::memcpy(d.avctx->extradata + old, d.csd1.data(), d.csd1.size());
+            d.avctx->extradata_size = old + d.csd1.size();
+        }
+    }
+    // Set time_base for video decoder to microseconds (matches demuxer output)
+    if (!d.audio) {
+        d.avctx->time_base = (AVRational){1, 1000000};
+    }
+
+    if (avcodec_open2(d.avctx, codec, nullptr) < 0) {
+        log("movie: FFmpeg failed to open %s decoder", codec_name);
+        avcodec_free_context(&d.avctx);
+        d.avctx = nullptr;
+        return false;
+    }
+
+    d.avframe = av_frame_alloc();
+    d.eos_hold = av_frame_alloc();
+    d.avpkt = av_packet_alloc();
+    if (!d.audio) {
+        d.sws = sws_getContext(d.width, d.height, d.avctx->pix_fmt,
+                               d.width, d.height, AV_PIX_FMT_NV12,
+                               SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!d.sws) {
+            log("movie: FFmpeg sws_getContext failed for NV12");
+        }
+    } else {
+        // Audio: resample to s16 interleaved at target sample_rate/channels
+        // Use the new swr_alloc_set_opts2 API (FFmpeg 6+)
+        AVChannelLayout out_ch_layout;
+        av_channel_layout_default(&out_ch_layout, d.channels);
+        AVChannelLayout in_ch_layout = d.avctx->ch_layout;
+        int ret = swr_alloc_set_opts2(&d.swr,
+                                      &out_ch_layout, AV_SAMPLE_FMT_S16, d.sample_rate,
+                                      &in_ch_layout, d.avctx->sample_fmt, d.avctx->sample_rate,
+                                      0, nullptr);
+        if (ret < 0 || !d.swr || swr_init(d.swr) < 0) {
+            log("movie: FFmpeg swr_init failed: %d", ret);
+            swr_free(&d.swr);
+            d.swr = nullptr;
+        }
+        av_channel_layout_uninit(&out_ch_layout);
+    }
+
+    log("movie: FFmpeg %s decoder opened (%dx%d / %d Hz, ch=%d)", codec_name,
+        d.width, d.height, d.sample_rate, d.channels);
+    return true;
+}
+
+static void ffmpeg_free(Decoder& d) {
+    if (d.avctx) {
+        avcodec_free_context(&d.avctx);
+        d.avctx = nullptr;
+    }
+    if (d.avframe) {
+        av_frame_free(&d.avframe);
+        d.avframe = nullptr;
+    }
+    if (d.eos_hold) {
+        av_frame_free(&d.eos_hold);
+        d.eos_hold = nullptr;
+    }
+    if (d.avpkt) {
+        av_packet_free(&d.avpkt);
+        d.avpkt = nullptr;
+    }
+    if (d.sws) {
+        sws_freeContext(d.sws);
+        d.sws = nullptr;
+    }
+    if (d.swr) {
+        swr_free(&d.swr);
+        d.swr = nullptr;
+    }
+    d.pkt_queue.clear();
+}
+
+static void emit_ffmpeg_frame(Decoder& d, int slot, AVFrame* frame, bool eos) {
+    if (d.audio) {
+        if (d.swr) {
+            uint8_t* out_ptr = nullptr;
+            int out_linesize = 0;
+            int nb_samples = frame->nb_samples;
+            av_samples_alloc(&out_ptr, &out_linesize, d.channels, nb_samples, AV_SAMPLE_FMT_S16, 0);
+            int converted = swr_convert(d.swr, &out_ptr, nb_samples,
+                                       (const uint8_t**)frame->extended_data, frame->nb_samples);
+            if (converted > 0) {
+                d.frames[slot].assign(out_ptr, out_ptr + out_linesize);
+            }
+            av_freep(&out_ptr);
+        } else {
+            size_t sz = frame->linesize[0];
+            d.frames[slot].assign(frame->data[0], frame->data[0] + sz);
+        }
+    } else if (d.sws) {
+        // Convert to tight NV12
+        d.frames[slot].resize(d.nv12_size());
+        uint8_t* dst[2] = { d.frames[slot].data(), d.frames[slot].data() + d.width * d.height };
+        int dst_stride[2] = { d.width, d.width };
+        sws_scale(d.sws, (const uint8_t* const*)frame->data, frame->linesize,
+                  0, d.height, dst, dst_stride);
+    } else {
+        d.frames[slot].clear();
+    }
+    d.outputs[slot] = { frame->pts, eos ? kEndOfStream : 0u, true };
+    d.ready.push_back(slot);
+    d.decoded++;
+}
+
+static bool pump_ffmpeg(Decoder& d) {
+    if (!d.avctx) return false;
+
+    bool any = false;
+    // Feed packets from queue
+    while (!d.pkt_queue.empty()) {
+        auto& pkt_data = d.pkt_queue.front();
+        d.avpkt->data = pkt_data.first.data();
+        d.avpkt->size = (int)pkt_data.first.size();
+        d.avpkt->pts = pkt_data.second;
+        d.avpkt->flags = 0;
+        int ret = avcodec_send_packet(d.avctx, d.avpkt);
+        if (ret == AVERROR(EAGAIN)) break;  // decoder full, try again later
+        if (ret < 0) {
+            char errbuf[128];
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            log("movie: avcodec_send_packet failed: %d (%s)", ret, errbuf);
+        }
+        d.pkt_queue.pop_front();
+    }
+
+    // If EOS was sent and queue is empty, send NULL packet to flush
+    if (d.eos_sent && d.pkt_queue.empty() && !d.codec_eos) {
+        int ret = avcodec_send_packet(d.avctx, nullptr);
+        if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+            char errbuf[128];
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            log("movie: avcodec_send_packet (flush) failed: %d (%s)", ret, errbuf);
+        }
+    }
+
+    // Receive frames. Once the game sent EOS, keep the last frame held until the decoder reports EOF, so that
+    // frame carries kEndOfStream (as MediaCodec does on Android).
+    for (int slot; (slot = d.free_slot()) >= 0;) {
+        int ret = avcodec_receive_frame(d.avctx, d.avframe);
+        if (ret == AVERROR(EAGAIN)) break;
+        if (ret == AVERROR_EOF) {
+            d.codec_eos = true;
+            if (d.has_eos_hold) {
+                emit_ffmpeg_frame(d, slot, d.eos_hold, true);
+                d.has_eos_hold = false;
+                any = true;
+            }
+            break;
+        }
+        if (ret < 0) {
+            log("movie: avcodec_receive_frame failed: %d", ret);
+            break;
+        }
+        if (d.eos_sent) {
+            if (d.has_eos_hold) {
+                emit_ffmpeg_frame(d, slot, d.eos_hold, false);
+                d.has_eos_hold = false;
+                any = true;
+            }
+            av_frame_unref(d.eos_hold);
+            av_frame_move_ref(d.eos_hold, d.avframe);
+            d.has_eos_hold = true;
+            continue;
+        }
+        emit_ffmpeg_frame(d, slot, d.avframe, false);
+        any = true;
+    }
+
+    return any;
+}
+#endif
+
 }  // namespace
 
 // For the per-present film trace (NX_TRACE_VIDEO, nvn_queue.cpp): pictures the game took, and the last one's pts.
@@ -501,6 +759,8 @@ void DecoderDtor(CPU& c) {
     if (it == g_decoders.end()) return;
 #if defined(__ANDROID__)
     if (it->second->codec) AMediaCodec_delete(it->second->codec);
+#elif defined(NX_HAVE_FFMPEG)
+    ffmpeg_free(*it->second);
 #endif
     g_decoders.erase(it);
 }
@@ -539,6 +799,8 @@ void DecoderConfigure(CPU& c) {
             d->mime.empty() ? "VP9" : d->mime.c_str(), d->width, d->height, d->csd0.size(), d->csd1.size(), d->max_input);
 #if defined(__ANDROID__)
     if (!d->codec && (d->audio || (d->width > 0 && d->height > 0))) d->codec = make_codec(*d);
+#elif defined(NX_HAVE_FFMPEG)
+    if (!d->avctx && (d->audio || (d->width > 0 && d->height > 0))) ffmpeg_init_avctx(*d);
 #endif
     c.x[0] = 0;
 }
@@ -577,11 +839,13 @@ void DecoderGetOutputFormat(CPU& c) {
     c.x[0] = d ? 0 : kTryAgain;
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(NX_HAVE_FFMPEG)
 // The codec's pictures come out on their own time, a few to tens of milliseconds after their input. The calls above
 // only take them when the game makes one, and CriVpdSwitch waits for the output event before it feeds much more: a
 // picture that came out after the last call stalled the video for good (the casino opening after New Game, 424
 // frames in, at ~15 fps until then). This guest thread drains every started codec every 2 ms and signals the event.
+// On PC it also wakes the video when the PTS of the next queued picture is reached (FFmpeg decodes faster than real
+// time, while the game's feeder would pull every picture at once).
 void movie_pump_thread(CPU& c) {
     log("movie: pump thread running");
     for (;;) {
@@ -592,9 +856,22 @@ void movie_pump_thread(CPU& c) {
             std::lock_guard lk(g_lock);
             const uint64_t now = plat::monotonic_ns();
             for (auto& [id, d] : g_decoders) {
+#if defined(__ANDROID__)
                 if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
+#elif defined(NX_HAVE_FFMPEG)
+                if (d->started && d->avctx && pump_ffmpeg(*d)) events.push_back(d->events[kOutputAvailable]);
+                if (d->started && d->avctx && !d->audio && d->pace_waiting && d->pace_ref_set && !d->ready.empty()) {
+                    const int64_t diff = d->outputs[d->ready.front()].pts - d->pace_ref_pts;
+                    const uint64_t due = d->pace_ref_ns + (diff > 0 ? uint64_t((__int128)diff * 1000) : 0);
+                    if (now >= due) {
+                        d->pace_waiting = false;
+                        events.push_back(d->events[kOutputAvailable]);
+                    }
+                }
+#endif
                 if (d->started && d->input_wanted && d->backlog() < Decoder::kMaxBacklog)
                     d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
+#if defined(__ANDROID__)
                 if (!d->started) continue;
                 // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
                 // thread is (what the game's reader waits for).
@@ -628,6 +905,7 @@ void movie_pump_thread(CPU& c) {
                     w.sent ? double(w.send_wait_ns) / 1e6 / double(w.sent) : 0.0, d->to_codec.size(), d->ready.size(), busy);
                 d->win = {};
                 d->win_from_ns = now;
+#endif
             }
         }
         if (dump) log_guest_threads();
@@ -677,11 +955,11 @@ void DecoderStart(CPU& c) {
                 }
             }
 #endif
+#if defined(__ANDROID__) || defined(NX_HAVE_FFMPEG)
+            start_pump_thread(c);
+#endif
         }
     }
-#if defined(__ANDROID__)
-    start_pump_thread(c);
-#endif
     signal(c, input_event);
     c.x[0] = 0;
 }
@@ -778,6 +1056,25 @@ void DecoderSendInputBufferForDecode(CPU& c) {
             d->last_sent_ns = plat::monotonic_ns(), d->starve_logged = false, d->last_sent_pts = pts;
         } else
 #endif
+#if defined(NX_HAVE_FFMPEG)
+        if (d->avctx) {
+            // Queue the packet for FFmpeg decoding
+            const uint8_t* src = d->inputs[index].data() + std::max<int64_t>(0, int64_t(c.x[2]));
+            size_t n = std::min<size_t>(size_t(std::max<int64_t>(0, int64_t(c.x[3]))),
+                                        d->inputs[index].size() - std::min<size_t>(d->inputs[index].size(), size_t(c.x[2])));
+            if (n > 0) {
+                // The PTS is in microseconds, matching the video decoder's time_base (1/1000000).
+                d->pkt_queue.emplace_back(std::vector<uint8_t>(src, src + n), pts);
+            }
+            d->eos_sent |= (flags & kEndOfStream) != 0;
+            // Decode synchronously
+            output = pump_ffmpeg(*d);
+            for (int k = 0; (flags & kEndOfStream) && !d->codec_eos && k < 100 && d->free_slot() >= 0; k++)
+                output |= pump_ffmpeg(*d);
+            d->win.sent++;
+            d->last_sent_ns = plat::monotonic_ns(), d->starve_logged = false, d->last_sent_pts = pts;
+        } else
+#endif
             d->emit(pts, flags & kEndOfStream);
         d->free_inputs.push_back(index);
         if (!d->format_sent) d->format_sent = true, events.push_back(d->events[kFormatChanged]);
@@ -792,13 +1089,46 @@ void DecoderSendInputBufferForDecode(CPU& c) {
 void DecoderAcquireOutputBufferIndex(CPU& c) {
     std::lock_guard lk(g_lock);
     Decoder* d = decoder(c.x[0]);
+    if (!d) return void(c.x[0] = kTryAgain);
+    if (d->ready.empty()) {
 #if defined(__ANDROID__)
-    if (d && d->ready.empty()) pump(*d, 0);
+        pump(*d, 0);
 #endif
-    if (d && d->ready.empty()) d->win.empty_acquires++;
-    if (!d || d->ready.empty()) return void(c.x[0] = kTryAgain);
+#if defined(NX_HAVE_FFMPEG)
+        pump_ffmpeg(*d);
+#endif
+    }
+    if (d->ready.empty()) {
+        d->win.empty_acquires++;
+        return void(c.x[0] = kTryAgain);
+    }
     int index = d->ready.front();
+#if defined(NX_HAVE_FFMPEG)
+    if (d->avctx && !d->audio) {
+        const uint64_t now = plat::monotonic_ns();
+        const int64_t pts = d->outputs[index].pts;
+        if (!d->pace_ref_set) {
+            d->pace_ref_set = true;
+            d->pace_ref_ns = now;
+            d->pace_ref_pts = pts;
+        } else {
+            const int64_t diff = pts - d->pace_ref_pts;
+            if (diff > 0) {
+                const uint64_t due = d->pace_ref_ns + uint64_t((__int128)diff * 1000);
+                if (now < due) {
+                    // The pump thread signals the output event when this picture is due; do not block the caller
+                    // (the same guest thread also services the audio decoder).
+                    d->pace_waiting = true;
+                    return void(c.x[0] = kTryAgain);
+                }
+            }
+        }
+    }
+#endif
     d->ready.pop_front();
+#if defined(NX_HAVE_FFMPEG)
+    d->pace_waiting = false;
+#endif
     ev_trace("acquired", index, int(d->ready.size()));
     d->win.acquired++;
     if (c.x[1]) st<int32_t>(c.x[1], index);
@@ -909,6 +1239,8 @@ void DecoderReleaseOutputBufferIndex(CPU& c) {
                     output_event = d->events[kOutputAvailable];
                     break;
                 }
+#elif defined(NX_HAVE_FFMPEG)
+            if (pump_ffmpeg(*d)) output_event = d->events[kOutputAvailable];
 #endif
         }
     }
@@ -1324,7 +1656,7 @@ NX_HLE("movie::Decoder::ReleaseOutputBufferIndex", DecoderReleaseOutputBufferInd
 NX_HLE("movie::Decoder::GetLastError", DecoderGetLastError);
 NX_HLE("movie::Decoder::GetOutputBuffer (format)", DecoderGetOutputBufferWithFormat);
 NX_HLE("movie::Decoder::GetOutputBufferFormat", DecoderGetOutputBufferFormat);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(NX_HAVE_FFMPEG)
 NX_HLE("__movie_pump_thread", movie_pump_thread);
 #endif
 

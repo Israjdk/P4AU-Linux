@@ -116,6 +116,21 @@ void user_opened(uint64_t lo, uint64_t hi) {
     g_have_last = true;
 }
 
+bool user_rename(uint64_t lo, uint64_t hi, const std::string& nickname) {
+    std::lock_guard lk(g_users_mtx);
+    load_locked();
+    for (auto& u : g_users) {
+        if (u.lo != lo || u.hi != hi) continue;
+        u.nickname = nickname.substr(0, 31);
+        if (u.nickname.empty()) u.nickname = "Player";
+        save_locked();
+        if (g_have_last && g_last.lo == lo && g_last.hi == hi) g_last.nickname = u.nickname;
+        log("users: renamed %s to %s", hex_uid(u.lo, u.hi).c_str(), u.nickname.c_str());
+        return true;
+    }
+    return false;
+}
+
 UserInfo user_last_opened() {
     auto all = users_all();
     std::lock_guard lk(g_users_mtx);
