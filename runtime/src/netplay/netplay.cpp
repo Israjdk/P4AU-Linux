@@ -1,6 +1,8 @@
-// Netplay LAN (local network) implementation: simple UDP input exchange.
+// Netplay LAN (local network) implementation: UDP lockstep frame exchange.
 // Host (NX_NET_HOST=1) listens on port 27015, Client (NX_NET_JOIN=<IP>) connects.
 // Both peers run deterministic mode with the same seed and exchange inputs every frame.
+// Lockstep: host waits for remote input before advancing each frame. Client waits for
+// host confirmation before advancing. This guarantees both peers are on the same frame.
 // Menu sync: client mirrors host's pad 0 inputs so both see the same menus.
 // Input delay: NX_NET_DELAY=<n> frames (default 2).
 
@@ -8,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +60,7 @@ constexpr uint8_t kMsgReady = 5;
 constexpr uint8_t kMsgStateHash = 6;
 constexpr uint8_t kMsgPing = 7;
 constexpr uint8_t kMsgDisconnect = 8;
+constexpr uint8_t kMsgFrameAdvance = 9;  // host -> client: "I advanced to frame N"
 
 struct MsgHdr {
     uint32_t magic;
@@ -101,6 +105,11 @@ struct StateHashMsg {
     uint64_t hash;
 };
 
+struct FrameAdvanceMsg {
+    MsgHdr hdr;
+    uint32_t frame;  // host's new frame number
+};
+
 }  // namespace
 
 // ---- shared state ----------------------------------------------------------
@@ -119,7 +128,20 @@ std::atomic<uint8_t> my_character{0};
 std::atomic<uint8_t> peer_character{0};
 
 // Input delay
-std::atomic<int> g_input_delay{1};
+std::atomic<int> g_input_delay{2};
+
+// ---- Lockstep state --------------------------------------------------------
+// The frame both peers are currently processing.
+std::atomic<uint32_t> g_lockstep_frame{0};
+
+// Host: have we received remote input for the current lockstep frame?
+std::atomic<bool> g_host_got_remote_input{false};
+// Client: has host confirmed advancing past our current frame?
+std::atomic<bool> g_client_got_advance{false};
+
+// Condition variables for efficient waiting
+std::mutex g_lockstep_mtx;
+std::condition_variable g_lockstep_cv;
 
 // ---- Remote input state (network thread writes, platform reads) ------------
 std::mutex g_remote_mtx;
@@ -272,6 +294,12 @@ void net_thread() {
                     g_remote_frame = im->hdr.frame;
                 }
                 g_remote_seq = im->hdr.seq;
+
+                // Host: signal that we have remote input for this frame
+                if (g_host.load()) {
+                    g_host_got_remote_input = true;
+                    g_lockstep_cv.notify_all();
+                }
             } else if (hdr->type == kMsgReady) {
                 ReadyMsg* rm = (ReadyMsg*)buf;
                 log("netplay: peer ready (player=%u char=%u)", (unsigned)rm->player_id, (unsigned)rm->character);
@@ -290,6 +318,12 @@ void net_thread() {
             } else if (hdr->type == kMsgPing) {
                 MsgHdr ph{kMagic, kMsgPing, {0}, g_local_seq++, 0};
                 sock_send(g_sock, from, &ph, sizeof(ph));
+            } else if (hdr->type == kMsgFrameAdvance) {
+                FrameAdvanceMsg* fa = (FrameAdvanceMsg*)buf;
+                // Client: host confirmed advancing to this frame
+                g_lockstep_frame = fa->frame;
+                g_client_got_advance = true;
+                g_lockstep_cv.notify_all();
             } else if (hdr->type == kMsgDisconnect) {
                 log("netplay: peer disconnected");
                 g_active = false;
@@ -484,8 +518,105 @@ bool get_remote_input(nx::plat::PadState& out) {
     return true;
 }
 
+// ---- Lockstep API ----------------------------------------------------------
+
+// Should this device advance the game frame?
+// Host: returns true when remote input for current frame has been received.
+// Client: returns true when host has confirmed advancing past current frame.
+bool should_advance_frame() {
+    if (!g_active.load()) return true;
+
+    uint32_t current = g_lockstep_frame.load();
+
+    if (g_host.load()) {
+        // Host: wait until we have remote input for this frame
+        std::unique_lock lk(g_lockstep_mtx);
+        if (!g_host_got_remote_input.load()) {
+            // Wait with timeout so we can still process disconnects
+            if (g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(100),
+                                       [&] { return g_host_got_remote_input.load() || !g_active.load(); })) {
+                // Got input or stopped
+            } else {
+                // Timeout: still waiting
+                return false;
+            }
+        }
+        g_host_got_remote_input = false;  // reset for next frame
+        return true;
+    } else {
+        // Client: wait until host confirms advancing past our current frame
+        std::unique_lock lk(g_lockstep_mtx);
+        if (!g_client_got_advance.load()) {
+            if (g_lockstep_cv.wait_for(lk, std::chrono::milliseconds(100),
+                                       [&] { return g_client_got_advance.load() || !g_active.load(); })) {
+                // Got advance or stopped
+            } else {
+                return false;
+            }
+        }
+        g_client_got_advance = false;  // reset for next frame
+        return true;
+    }
+}
+
+// Called by host after advancing a frame: notifies client and increments lockstep frame.
+void frame_advanced(uint32_t new_frame) {
+    if (!g_host.load()) return;
+
+    g_lockstep_frame = new_frame;
+
+    // Send FrameAdvance to client
+    if (g_peer_addr.sin_port != 0) {
+        FrameAdvanceMsg fa{};
+        fa.hdr.magic = kMagic;
+        fa.hdr.type = kMsgFrameAdvance;
+        fa.hdr.seq = g_local_seq++;
+        fa.hdr.frame = new_frame;
+        fa.frame = new_frame;
+        sock_send(g_sock, g_peer_addr, &fa, sizeof(fa));
+    }
+}
+
+// Called by host before processing a frame: resets remote input flag.
+void frame_started(uint32_t frame) {
+    if (!g_host.load()) return;
+    g_host_got_remote_input = false;
+}
+
 void on_frame() {
     if (!g_active.load()) return;
+
+    uint32_t current_frame = (uint32_t)g_frame.load();
+    g_lockstep_frame = current_frame;
+
+    if (g_host.load()) {
+        // Host: wait until remote input for this frame has been received
+        std::unique_lock lk(g_lockstep_mtx);
+        g_lockstep_cv.wait(lk, [&] {
+            return g_host_got_remote_input.load() || !g_active.load();
+        });
+        if (!g_active.load()) return;
+        g_host_got_remote_input = false;  // reset for next frame
+
+        // Notify client that we've advanced to this frame
+        if (g_peer_addr.sin_port != 0) {
+            FrameAdvanceMsg fa{};
+            fa.hdr.magic = kMagic;
+            fa.hdr.type = kMsgFrameAdvance;
+            fa.hdr.seq = g_local_seq++;
+            fa.hdr.frame = current_frame;
+            fa.frame = current_frame;
+            sock_send(g_sock, g_peer_addr, &fa, sizeof(fa));
+        }
+    } else {
+        // Client: wait until host confirms advancing to this frame
+        std::unique_lock lk(g_lockstep_mtx);
+        g_lockstep_cv.wait(lk, [&] {
+            return g_client_got_advance.load() || !g_active.load();
+        });
+        if (!g_active.load()) return;
+        g_client_got_advance = false;  // reset for next frame
+    }
 
     if (g_desync.load()) {
         log("netplay: desync detected, stopping");
