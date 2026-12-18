@@ -417,7 +417,8 @@ int main(int argc, char** argv) {
         if (argc >= 4) latency_ms = std::atoi(argv[3]);
         if (argc >= 5) jitter_ms = std::atoi(argv[4]);
         // Input delay 1 + the relay's latency: the lockstep really waits every frame (the stress this soak is
-        // for; the game-level soak with the real deterministic mode is games/p4au/tools/netplay_soak.sh).
+        // for; a game-level soak with the real deterministic mode — two game instances through the relay with
+        // scripted inputs and matching state hashes — is future work).
         setenv("NX_NET_DELAY", "1", 1);
     }
 

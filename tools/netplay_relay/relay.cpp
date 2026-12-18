@@ -164,6 +164,13 @@ bool peer_alive(const std::string& key, uint64_t now) {
     return it != g_peers.end() && (now - it->second.last_seen) <= kPeerStaleNs;
 }
 
+// Whether the peer at `key` sent something within `window_ns` — tighter than peer_alive: the lobby's "active"
+// flag tells a room that is being played or pinged from a zombie the reaper has not collected yet.
+bool peer_seen_recent(const std::string& key, uint64_t now, uint64_t window_ns) {
+    auto it = g_peers.find(key);
+    return it != g_peers.end() && (now - it->second.last_seen) <= window_ns;
+}
+
 // Drop peers that have gone silent, and rooms nobody can use any more (no live host and no live client). Peers get
 // a new ephemeral port on every restart, so without this both maps would grow without bound and a restarted client
 // could be told its room is "full" by its own dead address. An active session keeps exchanging packets, so its
@@ -276,6 +283,10 @@ void handle_control(int sock, const sockaddr_in& from, const uint8_t* buf, size_
             ri.has_host = 1;
             ri.has_client = r.has_client ? 1 : 0;
             ri.paired = (r.has_host && r.has_client) ? 1 : 0;
+            ri.active = (peer_seen_recent(addr_key(r.host), now, 3'000'000'000ull) ||
+                         (r.has_client && peer_seen_recent(addr_key(r.client), now, 3'000'000'000ull)))
+                            ? 1
+                            : 0;
         }
         list.count = (uint8_t)n_rooms;
         sendto(sock, &list, sizeof list, 0, (const sockaddr*)&from, sizeof from);

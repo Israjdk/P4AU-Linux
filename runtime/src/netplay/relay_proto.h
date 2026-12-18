@@ -48,9 +48,10 @@ struct RoomInfo {
     uint8_t has_host;    // 1 if a host is registered
     uint8_t has_client;  // 1 if a client is registered
     uint8_t paired;      // 1 if host and client are both in and paired
+    uint8_t active;      // 1 if either peer sent us a packet in the last 3 s (not a zombie room)
     uint8_t _pad;
 };
-static_assert(sizeof(RoomInfo) == kRoomLen + 4);
+static_assert(sizeof(RoomInfo) == kRoomLen + 5);
 
 struct RoomListMsg {
     RelayHdr hdr;

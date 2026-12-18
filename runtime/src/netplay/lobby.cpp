@@ -157,7 +157,7 @@ void field(int x, int y, int w, int h, std::string& value, int id, bool focus) {
 std::string room_status(const RoomInfo& r) {
     if (r.paired) return "en partida";
     if (r.has_host && r.has_client) return "2/2";
-    if (r.has_host) return "1/2 - esperando";
+    if (r.has_host) return r.active ? "1/2 - esperando" : "1/2 - inactiva";
     return "?";
 }
 

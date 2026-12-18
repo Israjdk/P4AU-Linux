@@ -16,6 +16,7 @@
 #include <nx/runtime.h>
 
 #include "kernel.h"  // KEvent/EventState/handle_add: the pre-signaled event for the account flow below
+#include "netplay/netplay.h"  // netplay::active(): the own-online hint knows whether a session runs
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -235,7 +236,18 @@ void socket_socket(CPU& c) {
     ret_i32(c, gfd);
 }
 
+// The game's own online (its network menu) reaches for official servers that no longer exist: the attempt
+// fails or hangs, and the player cannot tell why. Our netplay is the launcher's relay lobby, which needs no
+// official servers. One loud hint, the first time the game connects somewhere without a netplay session.
+void hint_own_online() {
+    static std::atomic<bool> shown{false};
+    if (!netplay::active() && !shown.exchange(true))
+        log("net: the game is trying its OWN online menu: the official servers are gone and this will fail or "
+            "hang. For netplay use the launcher's lobby (mode 4 / NX_NET_LOBBY) — it needs no official servers.");
+}
+
 void socket_connect(CPU& c) {
+    hint_own_online();
     const int gfd = int32_t(c.x[0]);
     const uint64_t addr = c.x[1];
     const uint64_t len = c.x[2];

@@ -97,10 +97,55 @@ verificando handshake, intercambio de inputs y lockstep — sin necesidad del ju
 `tests/relay_list_test.cpp` verifica el listado de salas (lo que usa el lobby):
 
 ```bash
-ctest -R netplay        # P2P + relay + protocolo
+ctest -R netplay        # P2P + relay + protocolo + desync + soak
 ctest -R relay_list     # listado de salas del relay
-./netplay_test relay ./netplay_relay 10 5   # solo el camino por relay
+./netplay_test relay ./netplay_relay 10 5          # solo el camino por relay
+./netplay_test desync                              # desync -> congelación -> abort
+./netplay_test soak ./netplay_relay 30 10 600      # 600 frames, latencia 30/10 ms, delay 1
 ```
+
+Modos de `netplay_test` (2026-12-18):
+
+- **desync**: los hashes de estado de los dos peers divergen desde un frame (`NX_NETPLAY_TEST_DESYNC_AT`) y el
+  gate de intercambio se baja con `NX_NET_HASH_GATE`; ambos peers deben congelarse y el abort cerrar la sesión.
+- **soak**: 600 frames (configurable) de inputs pseudoaleatorios distintivos por peer con **delay de entrada
+  1** y la latencia/jitter del relay — el lockstep espera de verdad cada frame — y cada input reciente del peer
+  debe llegar **exacto** (un hueco que la predicción tapara falla el test).
 
 El lobby en sí necesita pantalla (ventana SDL), así que se prueba en un escritorio con `NX_NET_LOBBY=1`; su
 consulta de salas usa el mismo protocolo que cubre `relay_list`.
+
+## Política de sesión (desync, desconexión, guardados) — 2026-12-18
+
+- **Desync** (hash de estado distinto en un frame de combate): **ambos peers se congelan** en el sitio — la
+  última imagen en pantalla queda marcada con un punto parpadeante arriba a la derecha, y el log registra los
+  dos hashes. El botón **NETPLAY** del menú F1 (Linux) la aborta; si nadie aborta, la sesión se termina sola a
+  los 30 s y el juego sigue solo (divergido). `NX_DET_HASH_WORDS=1` muestra qué palabra divergió. El gate de
+  intercambio de hashes (6000 en el juego, solo combate) se baja con `NX_NET_HASH_GATE` (para tests).
+- **Peer en silencio** (5 s sin paquetes): la sesión se **mantiene** (hold) hasta 30 s — los frames quedan
+  alineados, así que un peer que sigue vivo (un parpadeo, una recarga) puede re-entrar (el cliente reenvía su
+  join cada 5 s) y el juego se reanuda exactamente donde se paró. Si no vuelve: la sesión termina y el juego
+  sigue solo. Un paquete `Disconnect` explícito termina la sesión en el acto.
+- **Una sesión terminada no se reanuda**: un peer que reinicia arranca con otro número de frame, y dos
+  simulaciones no pueden encontrarse de nuevo sin rollback (fase 3 de
+  [netplay-rollback.md](netplay-rollback.md)) — para volver a jugar en red, reinicia los dos juegos.
+- **Guardados**: establecida la sesión, los peers intercambian un hash FNV-1a de sus `bbsave.dat`
+  (`kMsgSaveHash`); si difiere, hay un aviso llamativo en el log (categoría de menú, opciones y desbloqueos
+  pueden no coincidir — el combate puede desincronizarse). En una sola máquina con dos procesos, usa
+  **usuarios distintos** (`NX_USER`) para no pelearse por el guardado; el hash cubre los contenidos (no las
+  rutas) de todos los `user/save*`.
+- **Los menús los mueve el host**: pad 0 = input del host, pad 1 = input del cliente en ambos lados; los menús
+  leen el pad 0, así que el cliente ve navegar al host y su propio input se usa para la selección de P2
+  (personaje, escenario).
+- **Alcance**: pensado para Versus (dos humanos). Historia/Arcade sin auditar (streaming, IA de la CPU); la
+  detección de desync solo cubre el combate (frame ≥ gate).
+- **Lobby**: el listado de salas marca las inactivas (ningún peer con paquetes en los últimos 3 s): "1/2 -
+  esperando" frente a "1/2 - inactiva".
+- **Online propio del juego** (menú RED): los servidores oficiales no existen; el runtime registra una vez, en
+  el log, que el juego está intentando su online y que para jugar en red se use el lobby del launcher.
+- **Semilla de sesión**: el host genera una por sesión y la lleva en el `Accept` — los dos peers hacen
+  `det::start_session` con la misma semilla (el `NX_DET_SEED` manual es solo para pruebas fuera del netplay).
+- **Frame skipping** ("Saltar cuadros si va lento" en Android): compatible — solo cambia lo que se dibuja,
+  nunca la memoria del juego (`nvn_queue.cpp`), así que un peer que salta se mantiene al día con el que no.
+- **Espectadores**: no implementados — el protocolo es 1 a 1; haría falta que el relay difunda a un tercero y
+  un modo "solo mirar" en el juego. Trabajo futuro.
