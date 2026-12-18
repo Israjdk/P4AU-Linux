@@ -545,3 +545,40 @@ buffer RGBA propio) para configurar, instalar y arrancar el juego sin terminal. 
 No enlaza el runtime del juego: solo `keymap.cpp` + SDL3. Atajo para compilarlo y arrancarlo:
 `games/p4au/tools/launcher_gui.sh`. Verificacion sin pantalla: `NX_LAUNCHER_DUMP=<dir>` vuelca cada pestana (y el
 selector de archivos) a un PPM, como `NX_DEBUG_MENU_DUMP`; asi se revisa el layout sin ventana.
+
+### 2026-12-18: sesión de netplay — desync alto, guardados, tests, snapshot fase 2, fix de P2 y cloudflared fuera
+
+- **El desync ya no es silencioso**: un hash de estado distinto en combate → **ambos peers se congelan** (punto
+  parpadeante arriba a la derecha dibujado por el present pass, los dos hashes en el log), abortable con el botón
+  **NETPLAY** del menú F1; si nadie aborta, la sesión se termina sola a los 30 s. Un peer en silencio (5 s) →
+  **hold de 30 s**: los frames quedan alineados, el cliente reenvía su join cada 5 s y el juego se reanuda
+  exactamente donde se paró; si no vuelve, la sesión termina. Un `Disconnect` explícito la termina en el acto.
+  Una sesión terminada **no se reanuda** (un reinicio arrancaría en otro frame; encontrarse de nuevo exige
+  rollback): para volver a jugar en red se reinician los dos juegos. Botón NETPLAY en F1: estado (rtt, delay,
+  DESYNC/ESPERANDO) y abortar con un clic.
+- **Guardados**: `kMsgSaveHash` intercambia tras establecer la sesión un hash FNV-1a de los `bbsave.dat` de
+  todos los `user/save*` (contenidos, no rutas); si difiere, aviso llamativo en el log (categoría, opciones y
+  desbloqueos pueden no coincidir). `NX_NET_HASH_GATE` baja el frame (6000) desde el que se intercambian hashes
+  (tests).
+- **Tests**: `netplay_test` gana los modos `desync` (divergencia → congelación → abort) y `soak` (600 frames por
+  relay con latencia 30/10 ms y delay de entrada 1; cada input reciente del peer debe llegar exacto). ctest:
+  **11/11**.
+- **Rollback fase 2**: `netplay/snapshot.{h,cpp}` — snapshot completo de la memoria del invitado (nuevo
+  `vm_foreach` en `memory.cpp`) + los contadores deterministas (reloj virtual, sus lecturas, el splitmix64 de
+  `GenerateRandomBytes`, ahora en ámbito de namespace) + el frame; hooks `NX_SNAP_SAVE`/`NX_SNAP_LOAD=<file>@<frame>`
+  en `det::on_present` (load antes del hash del frame, save después) y protocolo de verificación de dos
+  ejecuciones en docs/netplay-rollback.md §8. La fase 3 (rebobinar la ejecución del hilo principal en la
+  frontera HLE del present) está diseñada en el doc, sin implementar.
+- **Online propio del juego**: el primer `socket::Connect` sin sesión registra una vez en el log que los
+  servidores oficiales no existen y que el netplay es el lobby del launcher.
+- **Lobby**: el listado de salas marca las inactivas ("1/2 - inactiva": ningún peer con paquetes en los últimos
+  3 s; flag `active` nuevo en `RoomInfo`).
+- **Fix del input de P2 en netplay (3 bugs)**: (1) `hid::connected(1)` devolvía true solo si el cliente pulsaba
+  algo en ese instante — en netplay P2 está **siempre conectado** (`netplay::active()`): el juego veía al
+  jugador remoto desconectarse en cuanto se quedaba quieto. (2) `keymap2.txt` se cargaba pero **nunca se
+  muestreaba**: el teclado P2 no hacía nada (versus local y cliente con ese layout); ahora va al slot 1.
+  (3) netplay capturaba solo el slot 0 (teclado 1 + mando 1) como input "local": **`NX_NET_LOCAL_PAD=0|1`** elige
+  qué slot manda este jugador (un cliente con mando 2 o teclas P2 pone `1`).
+- **cloudflared cancelado** (pedido del propietario): fuera `~/.cloudflared/` (config del túnel `p4au-relay`,
+  credenciales, certificado) y `start_relay.fish`. El túnel y el DNS de `p4au.lechterium.com.lectherium.com`
+  **siguen en la cuenta de Cloudflare** (borrarlos desde el dashboard). Sin endurecimiento del relay.

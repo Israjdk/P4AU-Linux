@@ -14,6 +14,7 @@
 #include <nx/runtime.h>
 
 #include "hid_input.h"
+#include "netplay/netplay.h"
 #include "platform.h"
 
 namespace nx {
@@ -432,6 +433,10 @@ plat::PadState hid::read_local(int player) {
 bool hid::connected(int player) {
     if (player == 0) return true;
     if (player != 1) return false;
+    // A netplay session always has its two players: pad 1 carries the remote player's input (netplay_set_pads),
+    // and "connected" must not flicker with whether they happen to be pressing a button this frame — the game
+    // saw the remote player drop out the moment they went idle.
+    if (netplay::active()) return true;
     {
         std::lock_guard lk(g_remote_m);
         if (g_remote[1].on) return true;

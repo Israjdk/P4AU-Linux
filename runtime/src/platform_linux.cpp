@@ -380,6 +380,19 @@ static void sample_input() {
         }
     }
 
+    // Player 2 keyboard (keymap2.txt): the same keyboard, its own keys (the F1 menu's "TECLADO P2" tab) — P2 in
+    // local versus, and for a netplay client whose player uses that layout (NX_NET_LOCAL_PAD=1 sends this slot).
+    if (g_window && !nx::dbg::menu_visible()) {
+        const bool* k = SDL_GetKeyboardState(nullptr);
+        for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
+            if (!k[sc]) continue;
+            nx::KeyBind b = nx::keymap2_bind_for(sc);
+            p2.buttons |= b.bit;
+            if (b.axis == 1) p2.lx = b.value;
+            else if (b.axis == 2) p2.ly = b.value;
+        }
+    }
+
     // Publish the raw hardware snapshot: keyboard 1 + gamepad 1 for player 0, gamepad 2 for player 1.
     // Netplay (from the game thread, in on_frame()) decides which player's input each pad carries.
     // sample_input() only snapshots the hardware; no frame delay and no netplay mapping here.

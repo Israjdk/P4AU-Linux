@@ -147,5 +147,9 @@ consulta de salas usa el mismo protocolo que cubre `relay_list`.
   `det::start_session` con la misma semilla (el `NX_DET_SEED` manual es solo para pruebas fuera del netplay).
 - **Frame skipping** ("Saltar cuadros si va lento" en Android): compatible — solo cambia lo que se dibuja,
   nunca la memoria del juego (`nvn_queue.cpp`), así que un peer que salta se mantiene al día con el que no.
+- **Controles en el netplay**: el input de cada jugador es su slot "local" de hardware: 0 = teclado 1 + mando
+  1 (por defecto); 1 = mando 2 + teclado P2 (`keymap2.txt`, pestaña "TECLADO P2" del menú F1) → ese cliente
+  pone `NX_NET_LOCAL_PAD=1` en su proceso (p. ej. dos mandos en una sola máquina). Durante la sesión P2 está
+  siempre "conectado": el juego ya no ve al jugador remoto desconectado cuando está quieto.
 - **Espectadores**: no implementados — el protocolo es 1 a 1; haría falta que el relay difunda a un tercero y
   un modo "solo mirar" en el juego. Trabajo futuro.

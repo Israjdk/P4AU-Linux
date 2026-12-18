@@ -467,6 +467,17 @@ uint64_t gen_seed() {
     return gen();
 }
 
+// Which raw input slot (platform: 0 = keyboard 1 + gamepad 1, 1 = gamepad 2 + the P2 keyboard layout,
+// keymap2.txt) carries THIS player's input in a session: NX_NET_LOCAL_PAD, 0 by default. A client whose player
+// plays on gamepad 2 or the P2 keys — two gamepads on one machine, or the F1 menu's "TECLADO P2" — sets it to 1.
+int local_pad_slot() {
+    static const int slot = [] {
+        const char* e = std::getenv("NX_NET_LOCAL_PAD");
+        return (e && e[0] == '1') ? 1 : 0;
+    }();
+    return slot;
+}
+
 // ---- network thread --------------------------------------------------------
 const char* msg_type_name(uint8_t t) {
     switch (t) {
@@ -1099,8 +1110,8 @@ void start() {
         const int gate = std::atoi(gate_env);
         if (gate >= 0) g_hash_gate = uint32_t(gate);
     }
-    log("netplay: input delay = %d frames, port = %u, hash gate = %u", g_input_delay.load(), g_net_port.load(),
-        g_hash_gate.load());
+    log("netplay: input delay = %d frames, port = %u, hash gate = %u, local input slot = %d (NX_NET_LOCAL_PAD)",
+        g_input_delay.load(), g_net_port.load(), g_hash_gate.load(), local_pad_slot());
 
     sock_create_udp();
     if (g_sock_v4 == INVALID_SOCK && g_sock_v6 == INVALID_SOCK) {
@@ -1440,11 +1451,12 @@ bool on_frame() {
     const uint64_t local_sample_idx = next_frame;              // we capture sample F+1 at present of F
     const uint64_t remote_sample_idx = next_frame > (uint64_t)delay ? next_frame - (uint64_t)delay : 0;
 
-    // 1) Capture our local input for sample F+1.
+    // 1) Capture our local input for sample F+1 — from OUR slot (NX_NET_LOCAL_PAD), so a client playing on
+    // gamepad 2 / the P2 keyboard sends what they actually press.
     // Real mode: platform's sample_input() writes to g_raw_pad[0/1]; read it here.
     // Test mode (NX_NETPLAY_STANDALONE): feed_local_input() sets g_local_pad; use that as fallback.
     nx::plat::PadState local_raw{};
-    bool have_raw = nx::plat::netplay_latest_raw_input(0, local_raw);
+    bool have_raw = nx::plat::netplay_latest_raw_input(local_pad_slot(), local_raw);
     if (!have_raw) {
         std::lock_guard lk(g_local_mtx);
         local_raw = g_local_pad;  // test mode fallback
