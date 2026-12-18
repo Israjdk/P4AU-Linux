@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,7 @@ VkExtent2D g_sc_extent{};
 VkExtent2D g_sc_current{};  // the surface's currentExtent when the swapchain was made (SUBOPTIMAL: did it change?)
 VkSurfaceTransformFlagBitsKHR g_sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 VkFormat g_sc_format = VK_FORMAT_B8G8R8A8_UNORM;
+std::atomic<bool> g_present_pass_refresh{false};  // the pass was toggled: remake the swapchain
 VkSemaphore g_acquired = VK_NULL_HANDLE, g_rendered = VK_NULL_HANDLE;
 VkBool32 g_depth_clip_control = VK_FALSE;
 bool g_indirect_count = false;  // VK_KHR_draw_indirect_count (P5R's occlusion culling, nvn_occlusion.cpp)
@@ -440,6 +442,8 @@ bool make_swapchain() {
 
 }  // namespace
 
+void present_pass_refresh() { g_present_pass_refresh.store(true, std::memory_order_relaxed); }
+
 std::recursive_mutex& gpu_lock() { return g_gpu; }
 VkDevice vk_device() { return g_device; }
 VkPhysicalDevice vk_physical() { return g_physical; }
@@ -719,7 +723,9 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         log("nvn/vk: new window: surface and swapchain re-made");
         if (!make_surface()) return;
     }
-    if (!g_swapchain && !make_swapchain()) return;
+    if (g_present_pass_refresh.exchange(false, std::memory_order_relaxed) || !g_swapchain) {
+        if (!make_swapchain()) return;
+    }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);

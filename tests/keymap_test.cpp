@@ -33,6 +33,13 @@ int main() {
     KeyAction a;
     CHECK(key_action_from_bind(key_action_bind(KeyAction::StickLeft), &a) && a == KeyAction::StickLeft);
     CHECK(!key_action_from_bind(KeyBind{}, &a));
+    // L3 / R3 (stick click) are rebindable actions too, with their own pad bits and stable file names.
+    CHECK(key_action_bind(KeyAction::StickL).bit == kStickL);
+    CHECK(key_action_bind(KeyAction::StickR).bit == kStickR);
+    CHECK(key_action_from_bind(key_action_bind(KeyAction::StickL), &a) && a == KeyAction::StickL);
+    CHECK(key_action_from_bind(key_action_bind(KeyAction::StickR), &a) && a == KeyAction::StickR);
+    CHECK(std::string(key_action_name(KeyAction::StickL)) == "L3");
+    CHECK(std::string(key_action_name(KeyAction::StickR)) == "R3");
 
     // Save and load: every entry survives the file round trip, in order.
     auto path = std::filesystem::temp_directory_path() / "p4au_keymap_test.txt";

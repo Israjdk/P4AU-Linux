@@ -66,6 +66,7 @@ const ActionInfo kActions[] = {
     {KeyAction::Down, "DOWN", "Down"},
     {KeyAction::StickLeft, "STICK_LEFT", "Stick Left"}, {KeyAction::StickUp, "STICK_UP", "Stick Up"},
     {KeyAction::StickRight, "STICK_RIGHT", "Stick Right"}, {KeyAction::StickDown, "STICK_DOWN", "Stick Down"},
+    {KeyAction::StickL, "L3", "L3"}, {KeyAction::StickR, "R3", "R3"},
 };
 
 const ActionInfo* find_action(KeyAction a) {
@@ -153,6 +154,8 @@ KeyBind key_action_bind(KeyAction a) {
     case KeyAction::StickUp: return {0, 2, kStickMax};
     case KeyAction::StickRight: return {0, 1, kStickMax};
     case KeyAction::StickDown: return {0, 2, -kStickMax};
+    case KeyAction::StickL: return {kStickL};
+    case KeyAction::StickR: return {kStickR};
     case KeyAction::Count: break;
     }
     return {};
@@ -205,7 +208,7 @@ bool keymap_save(const std::string& path) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
     f << "# P4AU Linux keymap: <key>=<action>. Edit it from the game: F1, tab TECLADO.\n";
-    f << "# Actions: A B X Y L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN STICK_LEFT STICK_UP STICK_RIGHT STICK_DOWN\n";
+    f << "# Actions: A B X Y L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN STICK_LEFT STICK_UP STICK_RIGHT STICK_DOWN L3 R3\n";
     for (const KeyEntry& e : g_entries) {
         KeyAction a;
         if (!key_action_from_bind(e.bind, &a)) continue;
@@ -289,7 +292,7 @@ bool keymap2_save(const std::string& path) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
     f << "# P4AU Linux keymap2 (Player 2): <key>=<action>. Edit it from the game: F1, tab TECLADO P2.\n";
-    f << "# Actions: A B X Y L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN STICK_LEFT STICK_UP STICK_RIGHT STICK_DOWN\n";
+    f << "# Actions: A B X Y L R ZL ZR PLUS MINUS LEFT UP RIGHT DOWN STICK_LEFT STICK_UP STICK_RIGHT STICK_DOWN L3 R3\n";
     for (const KeyEntry& e : g_entries2) {
         KeyAction a;
         if (!key_action_from_bind(e.bind, &a)) continue;

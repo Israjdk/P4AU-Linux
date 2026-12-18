@@ -7,6 +7,7 @@
 //   final image has no meaningful alpha.
 // On by default on Android. NX_PRESENT_PASS=1 turns it on elsewhere (checking it on the Mac), =0 off (the blit).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -291,16 +292,31 @@ bool make_pipeline(VkFormat format) {
 
 }  // namespace
 
+std::atomic<bool>& fps_overlay_state() {
+    static std::atomic<bool> on{[] {
+        const char* e = std::getenv("NX_SHOW_FPS");
+        return e && e[0] == '1';
+    }()};
+    return on;
+}
+
+bool fps_overlay_wanted() { return fps_overlay_state().load(std::memory_order_relaxed); }
+void set_fps_overlay(bool on) { fps_overlay_state().store(on, std::memory_order_relaxed); }
+
 bool present_pass_wanted() {
-    static const bool on = [] {
+    static const bool env_on = [] {
         const char* e = std::getenv("NX_PRESENT_PASS");
 #if defined(__ANDROID__)
         return !e || e[0] != '0';
 #else
-        return (e && e[0] == '1') || fsr_on();  // FSR is a pass of this one
+        return e && e[0] == '1';
 #endif
     }();
-    return on;
+#if defined(__ANDROID__)
+    return env_on || fps_overlay_wanted();  // the FPS overlay is drawn by the pass
+#else
+    return env_on || fsr_on() || fps_overlay_wanted();  // FSR is a pass of this one
+#endif
 }
 
 void present_pass_release() { destroy_targets(); }  // before the swapchain whose images they view is destroyed
@@ -401,12 +417,8 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
     plat::OverlayShape shapes[kOverlayMax];
     size_t count = plat::touch_overlay(shapes, kOverlayMax);
-    // NX_SHOW_FPS=1 (the launcher's FPS counter, off by default): presents over the last second, top left.
-    static const bool show_fps = [] {
-        const char* e = std::getenv("NX_SHOW_FPS");
-        return e && e[0] == '1';
-    }();
-    if (show_fps && count < kOverlayMax) {
+    // NX_SHOW_FPS=1 or the F1 menu's toggle: presents over the last second, top left.
+    if (fps_overlay_wanted() && count < kOverlayMax) {
         static uint64_t t0 = plat::monotonic_ns(), frames = 0;
         static uint32_t fps = 0;
         uint64_t now = plat::monotonic_ns();

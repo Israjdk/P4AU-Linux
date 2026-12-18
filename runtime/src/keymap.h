@@ -27,6 +27,7 @@ enum class KeyAction : uint8_t {
     A, B, X, Y, L, R, ZL, ZR, Plus, Minus,
     Left, Up, Right, Down,
     StickLeft, StickUp, StickRight, StickDown,
+    StickL, StickR,  // L3, R3: clicking the sticks
     Count
 };
 constexpr size_t kKeyActionCount = size_t(KeyAction::Count);

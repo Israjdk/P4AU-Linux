@@ -15,6 +15,7 @@
 
 #include "debug_font.h"
 #include "keymap.h"
+#include "nvn/nvn_vk.h"
 #include "platform.h"
 #include "users.h"
 
@@ -35,6 +36,7 @@ constexpr uint32_t kBad = 0xFFE86A6A;
 
 enum HitId {
     kHitTabUser = 1, kHitTabKeys = 2, kHitTabKeys2 = 3,
+    kHitFpsToggle = 4,
     kHitSaveName = 10, kHitRevertName = 11, kHitCloseUser = 12,
     kHitDefaults = 30, kHitReload = 31, kHitCloseKeys = 32,
     kHitDefaults2 = 40, kHitReload2 = 41, kHitCloseKeys2 = 42,
@@ -209,11 +211,12 @@ void draw_user_tab() {
 }
 
 void draw_keys_tab() {
+    const int rows = (int(kKeyActionCount) + 1) / 2;
     for (int i = 0; i < int(kKeyActionCount); i++) {
         KeyAction a = KeyAction(i);
         bool capture = g.capture == i;
-        int x = (i / 9) ? 408 : 16;
-        int y = 96 + (i % 9) * 38;
+        int x = (i / rows) ? 408 : 16;
+        int y = 96 + (i % rows) * 38;
         fill(x, y, 376, 36, kPanel);
         frame_box(x, y, 376, 36, capture ? kAccent : kBorder);
         text(x + 10, y + 4, key_action_display(a), kText, 2);
@@ -239,11 +242,12 @@ void draw_keys_tab() {
 }
 
 void draw_keys2_tab() {
+    const int rows = (int(kKeyActionCount) + 1) / 2;
     for (int i = 0; i < int(kKeyActionCount); i++) {
         KeyAction a = KeyAction(i);
         bool capture = g.capture == i;
-        int x = (i / 9) ? 408 : 16;
-        int y = 96 + (i % 9) * 38;
+        int x = (i / rows) ? 408 : 16;
+        int y = 96 + (i % rows) * 38;
         fill(x, y, 376, 36, kPanel);
         frame_box(x, y, 376, 36, capture ? kAccent : kBorder);
         text(x + 10, y + 4, key_action_display(a), kText, 2);
@@ -274,6 +278,9 @@ void build_frame() {
     text(16, 14, "P4AU - MENU DEBUG", kAccent, 2);
     std::string hint = "F1 cierra";
     text(kW - 16 - text_width(hint, 1), 20, hint, kDim, 1);
+    bool fps = nx::nvn::fps_overlay_wanted();
+    button(kW - 16 - text_width(hint, 1) - 12 - 190, 10, 190, 26, fps ? "FPS: ACTIVADO" : "FPS: DESACTIVADO",
+           kHitFpsToggle, fps, 1);
     tab_button(16, 50, 150, "USUARIO", g.tab == 0, kHitTabUser);
     tab_button(178, 50, 150, "TECLADO", g.tab == 1, kHitTabKeys);
     tab_button(340, 50, 150, "TECLADO P2", g.tab == 2, kHitTabKeys2);
@@ -417,6 +424,14 @@ void key_down(uint32_t scancode, bool repeat) {
 }
 
 void activate(int id) {
+    if (id == kHitFpsToggle) {
+        bool on = !nx::nvn::fps_overlay_wanted();
+        nx::nvn::set_fps_overlay(on);
+        nx::nvn::present_pass_refresh();  // the overlay needs the present pass: remake the swapchain
+        set_status(on ? "Contador de FPS activado" : "Contador de FPS desactivado", true);
+        g.dirty = true;
+        return;
+    }
     if (id == kHitTabUser) { g.tab = 0; load_name(); g.dirty = true; return; }
     if (id == kHitTabKeys) { g.tab = 1; g.capture = -1; g.dirty = true; return; }
     if (id == kHitTabKeys2) { g.tab = 2; g.capture = -1; g.dirty = true; return; }
