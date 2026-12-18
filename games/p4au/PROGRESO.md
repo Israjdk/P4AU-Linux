@@ -1,6 +1,6 @@
 # Port nativo de Persona 4 Arena Ultimax a Android — progreso
 
-Última actualización: 2026-11-04 (sesión 4: Versus local con dos jugadores en PC y modo determinista)
+Última actualización: 2026-12-17 (netplay por relay con salas y lobby, red endurecida, framework de rollback, CI y flags de build)
 
 ## Estado en una línea
 
@@ -444,3 +444,104 @@ compilan; en PC arranca a 60 fps (`runs/p5rfix1`). Sin probar en la tablet.
   - Cliente: `bash games/p4au/tools/launcher.sh` → opción 3, IP del host (o `NX_NET_JOIN=192.168.1.XX ./private/p4au/build/p4au`)
   - Puerto UDP 27015 abierto en firewall del host.
 - Pendientes: test `shader_cache`, CI/CD, README, etc.
+
+### 2026-12-17: Netplay por relay con salas, lobby dentro del juego, rollback (fase 1), CI y flags de build
+
+Todo lo de esta sección va sobre el LAN netplay de la sección anterior (lockstep determinista). Diseño y detalles en
+[docs/netplay-relay.md](../../docs/netplay-relay.md) y [docs/netplay-rollback.md](../../docs/netplay-rollback.md).
+
+**Relay privado de netplay** (`tools/netplay_relay/relay.cpp`, target `netplay_relay`): un servidor UDP propio que
+empareja un host y un cliente para una **sala** y les reenvía sus paquetes NXNP con **latencia y jitter
+configurables** (`--port`, `--latency MS`, `--jitter MS`). Sirve para probar el online (y más tarde el rollback) en
+una sola máquina o a través de un servidor propio, sin abrir puertos entre las dos máquinas. El relay nunca parsea el
+tráfico de juego (solo lo reenvía); el control usa otro magic (`RLY\x01` vs `NXNP`), así que nunca se confunden.
+- Protocolo de control en `runtime/src/netplay/relay_proto.h`: `REG_HOST`/`REG_JOIN` para emparejar, `PAIRED`/
+  `WAITING`/`REFUSED` como respuesta, y `LIST_ROOMS`/`ROOM_LIST` para el listado de salas (solo lectura).
+- Los peers que llevan >15 s sin paquetes se dan por muertos y su sitio se reutiliza (un cliente reiniciado, con
+  puerto efímero nuevo, ya no encuentra su sala "llena" por su propia dirección muerta).
+
+**Lobby dentro del juego** (`runtime/src/netplay/lobby.{h,cpp}`, con `NX_NET_LOBBY=1`, modo 4 del launcher): ventana
+SDL3 previa al arranque para elegir relay y sala (listar salas, crear como host, unirse como cliente). Solo explora y
+configura (fija `NX_NET_RELAY`/`NX_NET_ROOM`/`NX_NET_HOST`/`NX_NET_JOIN`); el emparejamiento real lo hace
+`netplay::start()`. Como el netplay es lockstep, la sala se elige antes de arrancar.
+
+**Modo relay en el juego** (`netplay.cpp`, opt-in vía `NX_NET_RELAY=ip:puerto`): ambos peers se conectan al relay en
+vez de hablar peer-to-peer. El host registra la sala y sigue (no bloquea esperando cliente); el cliente espera a ser
+emparejado. Una vez emparejados, `g_peer_addr` es el relay y todos los paquetes pasan por él, de modo que la
+autenticación existente (solo se aceptan paquetes de la dirección del peer) sigue valiendo.
+
+**Endurecimiento de la red** (`netplay.cpp` + `runtime/src/netplay/netplay_proto.h`):
+- El protocolo de juego sale a su propia cabecera con `static_assert` de tamaños y validación por tipo: un paquete
+  corto o desconocido se descarta entero antes de leer ningún campo (memcpy, nunca cast en el buffer).
+- Los paquetes de sesión (inputs, estado, lockstep) solo se aceptan de la dirección autenticada del peer: un
+  extraño en la LAN no puede inyectar inputs, fingir una desconexión ni hacerse cargo de una partida.
+- Ping/pong con timestamps para el RTT suavizado (`net_rtt_ns`), detección de desconexión a los 5 s, auto-reconexión
+  del cliente cada 5 s, y buffer de inputs por frame (el UDP puede llegar desordenado) con historial redundante.
+
+**Arreglos de esta sesión:**
+- **Bug del relay (host):** en `relay_register_host`, el *fallback* de timeout (relay no confirma en 2 s) dejaba
+  `g_peer_addr` en ceros con `g_peer_addr_len = sizeof(...)`: como la longitud era ≠0, `sock_send` enviaba a una
+  dirección inválida y la autenticación nunca coincidía → el host quedaba inservible justo con red inestable. Ahora
+  el *fallback* usa la dirección real del relay. (Las variables `from`/`from_len` externas quedaban sin usar por un
+  *shadowing* dentro del bucle; se quitaron.)
+- **Limpieza del relay:** `cleanup_stale()` borra cada 5 s los peers mudos (>15 s) y las salas sin host ni cliente
+  vivos; antes `g_rooms`/`g_peers` crecían sin límite. Verificado con un test que espera a que caduquen.
+- **Código muerto:** fuera `g_host_got_remote_input` y `g_client_got_advance` (se escribían, nunca se leían; el
+  lockstep espera vía `has_exact_remote_input`).
+- Comentarios obsoletos corregidos (delay de input por defecto = 4, state sync cada 2 frames).
+
+**Rollback netcode, fase 1** (`runtime/src/netplay/rollback.h` + `tests/rollback_test.cpp`): el framework de rollback
+**sin estado real todavía**, según el plan de `docs/netplay-rollback.md`. Cada peer predice el input remoto (el último
+visto, o neutral), simula ya, guarda un snapshot por frame y, cuando llega el input real y difiere del predicho,
+rebobina y re-simula. El estado de simulación es opaco (callbacks `save`/`load`/`step`): la fase 2 enchufará el
+snapshot real de la memoria del juego. Testeado contra un estado simulado determinista con latencia inyectada
+(verifica que converge al mismo estado que una simulación con todos los inputs, y la guarda de "input demasiado
+antiguo para la ventana"). **Fase 1 sola no cambia el juego en marcha**: el netplay sigue siendo lockstep; esto es la
+base sobre la que crecer.
+
+**CI** (`.github/workflows/ci.yml`): en cada push a `main` y cada PR, compila y pasa `ctest` en Ubuntu con clang. El
+repo no lleva código del juego (`private/` está en `.gitignore`), así que CMake compila solo los tests unitarios
+(netplay P2P + relay, protocolo, listado de salas, keymap, helpers NVN, rollback) — sin Vulkan, SDL3 ni FFmpeg. Para
+eso los targets del relay se definieron antes del `return()` temprano de "sin código generado".
+
+**Flags de build opt-in** (`CMakeLists.txt`, ambas OFF por defecto): `NX_OPT3=ON` compila los módulos del juego y el
+runtime con `-O3` en vez de `-O2`; `NX_LTO=ON` activa ThinLTO. Ambas tocan solo el build x86-64 Linux/PC y **no tocan
+`-ffp-contract=off`** (el redondeo de Switch, y el determinismo del netplay, no cambian). Hay que medirlas antes de
+dejarlas puestas; el build por defecto (-O2) sigue siendo el probado.
+
+**Tests:** `ctest` ahora corre 9 suites (antes 6 en un checkout sin juego): se sumaron `rollback`, y los del relay
+(`netplay_relay`, `relay_list`) que antes solo se construían con código del juego.
+
+### 2026-12-17 (tarde): Launcher grafico (SDL3), para no depender de la terminal
+
+`games/p4au/launcher/launcher.cpp` (target `p4au_launcher`, se compila solo con `build_pc.sh` porque esta en el
+target `all`): una ventana SDL3 del mismo estilo inmediato que el menu F1 y el lobby (fuente 8x8 de `debug_font.h`,
+buffer RGBA propio) para configurar, instalar y arrancar el juego sin terminal. Cuatro pestanas:
+
+- **JUGAR**: modo (sin red / online por relay) y lista de usuarios de `users.txt`. Los modos LAN directos
+  (host/cliente) se quitaron: el relay cumple la misma funcion sin que las dos maquinas tengan que alcanzarse. El modo
+  relay tiene dos bloques: **servidor relay en este equipo** (IP de escucha + puerto + boton INICIAR/PARAR RELAY) y
+  **conectar al relay** (ip:puerto y sala). El servidor se puede levantar desde aqui con la IP que se quiera:
+  `127.0.0.1` para jugar en esta maquina/LAN, o una IP de Tailscale/LAN para jugadores externos (el relay acepta
+  `--bind` desde esta version). El launcher lanza `netplay_relay --bind <ip> --port <puerto> --quiet` con fork+exec, guarda su
+  pid en `relay.pid` (para poder pararlo aunque se reabra el launcher) y vuelca su salida a `relay.log`; el relay
+  sobrevive al cierre del launcher. `--relay-selftest` comprueba inicio/parada sin ventana. Al jugar fija las mismas
+  variables que `launcher.sh` (`NX_DATA_ROOT`, `NX_USER`, `NX_MEM_LIMIT_GB`, `NX_GPU`, `NX_FPS_CAP`, `NX_HANDHELD`,
+  `NX_LOG` y, en el modo relay, `NX_NET_LOBBY=1` + `NX_NET_RELAY` + `NX_NET_ROOM`, que abre el lobby dentro del juego)
+  y **reemplaza su proceso con el juego** (`execv`), así queda un solo proceso.
+- **TECLADO** (Jugador 1 / Jugador 2 con un selector): reasignacion de teclas reutilizando el modulo `keymap` (el
+  mismo que edita el menu F1), con captura de tecla, "por defecto" y "recargar"; guarda al instante en `keymap.txt` /
+  `keymap2.txt`.
+- **COMPILAR**: recompila con `build_pc.sh` en un hilo y muestra la salida en vivo (con aviso si falta el codigo del
+  juego preparado, `private/p4au/gen`).
+- **INSTALAR**: instala desde la copia del juego del jugador. Se eligen con un **selector de archivos propio** (SDL3 no
+  trae dialogos nativos; es un explorador de directorios modal con filtro por extension) la **ROM** (`.nsp`/`.xci`),
+  **prod.keys** y **title.keys** (opcional; si se deja vacio usa prod.keys). El boton **PREPARAR E INSTALAR** lanza
+  `prepare_pc.sh <keys> <title.keys> <rom> [--skip-import] && build_pc.sh` en un hilo y muestra la salida: importa el
+  NSP, recompila main/sdk, traduce los shaders a SPIR-V y compila. Casilla "omitir importacion" para solo recompilar +
+  shaders sin reimportar los ~15 GB. Avisa (sin bloquear) si falta el entorno de una sola vez (`private/venv`,
+  `private/third_party/dotnet`, de `tools/setup_android_linux.sh`). Las rutas van citadas para shells (`shell_quote`).
+
+No enlaza el runtime del juego: solo `keymap.cpp` + SDL3. Atajo para compilarlo y arrancarlo:
+`games/p4au/tools/launcher_gui.sh`. Verificacion sin pantalla: `NX_LAUNCHER_DUMP=<dir>` vuelca cada pestana (y el
+selector de archivos) a un PPM, como `NX_DEBUG_MENU_DUMP`; asi se revisa el layout sin ventana.
