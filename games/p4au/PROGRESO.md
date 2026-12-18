@@ -582,3 +582,10 @@ selector de archivos) a un PPM, como `NX_DEBUG_MENU_DUMP`; asi se revisa el layo
 - **cloudflared cancelado** (pedido del propietario): fuera `~/.cloudflared/` (config del túnel `p4au-relay`,
   credenciales, certificado) y `start_relay.fish`. El túnel y el DNS de `p4au.lechterium.com.lectherium.com`
   **siguen en la cuenta de Cloudflare** (borrarlos desde el dashboard). Sin endurecimiento del relay.
+- **Launcher simplificado** (veredicto del usuario: "demasiado confuso"): la pestaña JUGAR ahora pide solo modo,
+  usuario y dirección del relay; la **sala y el rol (HOST/CLIENT) se eligen únicamente en el lobby dentro del
+  juego** (antes se pedían dos veces: launcher y luego lobby). Fuera el bloque "servidor relay en este equipo"
+  (INICIAR/PARAR RELAY, `relay.pid`, `relay.log`) y `--relay-selftest`: el relay se arranca aparte
+  (`games/p4au/tools/run_relay.sh`). Al jugar en línea el launcher fija `NX_NET_LOBBY=1` + `NX_NET_RELAY` (el
+  defecto del lobby) y ya no fija `NX_NET_ROOM`. Tres líneas de pista explican el flujo. Verificado con
+  `NX_LAUNCHER_DUMP` (todas las pestañas se vuelcan sin ventana). `launcher.sh` (terminal) sin cambios.

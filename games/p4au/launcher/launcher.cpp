@@ -1,7 +1,8 @@
 // P4AU launcher: a small graphical front-end (SDL3) so the game can be configured, installed and started without the
-// terminal. It replaces games/p4au/tools/launcher.sh for players: pick how to play (offline, LAN host, LAN client, or
-// online through the relay with the in-game lobby), pick the user, rebind the keyboard, pick the game's ROM and keys
-// and install (import + recompile + shaders + build) with one button, or just recompile.
+// terminal. It replaces games/p4au/tools/launcher.sh for players: pick how to play (offline, or online through a
+// relay — the room and the host/client role are then chosen in the in-game lobby), pick the user, rebind the
+// keyboard, pick the game's ROM and keys and install (import + recompile + shaders + build) with one button, or
+// just recompile. The relay itself is started outside the launcher (games/p4au/tools/run_relay.sh or a service).
 //
 // It is a separate executable (p4au_launcher), not part of the game: it draws its own pixels with the 8x8 font in
 // debug_font.h (the same immediate-mode style as the F1 debug menu and the netplay lobby), reuses the keymap module
@@ -15,17 +16,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -64,11 +62,10 @@ enum Mode { kModeOffline = 0, kModeRelay = 1 };
 enum HitId {
     kHitTabBase = 1,  // + tab index
     kHitModeBase = 10, kHitPlay = 20, kHitUserBase = 30,
-    kHitRelay = 42, kHitRoom = 43,
+    kHitRelay = 42,  // the relay address field; the room and the role are chosen in the in-game lobby
     kHitRom = 44, kHitKeys = 45, kHitTKeys = 46,
     kHitBrowseRom = 47, kHitBrowseKeys = 48, kHitBrowseTKeys = 49,
     kHitSkipImport = 52, kHitKeysP1 = 53, kHitKeysP2 = 54, kHitDefaults = 55, kHitReload = 56,
-    kHitRelayBind = 57, kHitRelayPort = 58, kHitRelayToggle = 59,
     kHitActionBase = 100, kHitActionBase2 = 300,
     kHitBuild = 200, kHitBuildClear = 201, kHitPrepare = 202,
     kHitFbCancel = 210, kHitFbEntryBase = 5000,
@@ -86,12 +83,8 @@ struct State {
     int capture = -1;  // KeyAction being rebound, -1 none
     bool keys_p2 = false;  // the keyboard tab shows player 2 when true
     int sel_user = 0;
-    std::string relay = "127.0.0.1:27016";  // the relay this client connects to (ip:puerto)
-    std::string room = "p4au";
-    // The local relay server this launcher can start: which interface it listens on and on which port. 127.0.0.1 for
-    // play on this machine / the local network, or a Tailscale / LAN address for peers elsewhere.
-    std::string relay_bind = "127.0.0.1";
-    std::string relay_port = "27016";
+    std::string relay = "127.0.0.1:27016";  // the relay this client connects to (ip:puerto); the in-game lobby
+                                            // uses it as its default and picks the room and the role there
     // Install: the player's own dump and keys.
     std::string rom, keys, tkeys;
     bool skip_import = false;
@@ -251,9 +244,6 @@ struct FileBrowser {
 std::string* field_ptr(int id) {
     switch (id) {
         case kHitRelay: return &g.relay;
-        case kHitRoom: return &g.room;
-        case kHitRelayBind: return &g.relay_bind;
-        case kHitRelayPort: return &g.relay_port;
         case kHitRom: return &g.rom;
         case kHitKeys: return &g.keys;
         case kHitTKeys: return &g.tkeys;
@@ -368,11 +358,6 @@ void fb_draw() {
     button(bx + kFbW - 140, by + kFbH - 38, 126, 30, "CANCELAR", kHitFbCancel);
 }
 
-// The relay-server controls are defined further down (they need the path and status helpers); the JUGAR tab and the
-// click handler use them, so they are declared here.
-bool relay_running();
-void toggle_relay();
-
 // ---- the JUGAR tab -----------------------------------------------------------------------------------------------
 const char* mode_name(Mode m) {
     switch (m) {
@@ -388,21 +373,15 @@ void draw_play() {
         button(16 + i * 232, 72, 220, 40, modes[i].label, kHitModeBase + i, g.mode == modes[i].m);
 
     if (g.mode == kModeRelay) {
-        // The relay server can run right here: choose the interface it listens on (127.0.0.1 for this machine / the
-        // local network, or a Tailscale / LAN address for players elsewhere) and the port, then start or stop it.
-        text(16, 124, "Servidor relay en este equipo (127.0.0.1 local; IP de Tailscale/LAN para jugadores externos):",
+        // The only thing the launcher needs from the player: which relay to connect to. The room and the host/client
+        // role are chosen in the in-game lobby (NX_NET_LOBBY), which lists the relay's rooms — one place, not two.
+        text(16, 124, "Relay al que se conectan los dos jugadores (ip:puerto):", kDim, 1);
+        field(16, 140, 250, 30, g.relay, kHitRelay, g.focus == kHitRelay);
+        text(276, 146, "ip:puerto", kDim, 1);
+        text(16, 182, "Flujo: los dos jugadores apuntan al mismo relay; la SALA y el rol (HOST crea / CLIENT se",
              kDim, 1);
-        field(16, 140, 170, 30, g.relay_bind, kHitRelayBind, g.focus == kHitRelayBind);
-        field(196, 140, 80, 30, g.relay_port, kHitRelayPort, g.focus == kHitRelayPort);
-        bool run = relay_running();
-        button(286, 140, 180, 30, run ? "PARAR RELAY" : "INICIAR RELAY", kHitRelayToggle, !run, 1);
-        text(16, 176, run ? ("Relay activo en " + g.relay_bind + ":" + g.relay_port) : "Relay detenido",
-             run ? kGood : kDim, 1);
-        text(16, 194, "Conectar al relay (los dos jugadores usan el mismo relay y la misma sala):", kDim, 1);
-        field(16, 210, 250, 30, g.relay, kHitRelay, g.focus == kHitRelay);
-        field(276, 210, 180, 30, g.room, kHitRoom, g.focus == kHitRoom);
-        text(466, 216, "ip:puerto", kDim, 1);
-        text(466, 228, "sala", kDim, 1);
+        text(16, 198, "une) se eligen en el lobby dentro del juego.", kDim, 1);
+        text(16, 214, "El relay se arranca aparte:  bash games/p4au/tools/run_relay.sh", kDim, 1);
     } else {
         text(16, 132, "Un solo jugador, sin red.", kDim, 1);
     }
@@ -581,8 +560,9 @@ void launch() {
     ::setenv("NX_HANDHELD", "1", 1);
     ::setenv("NX_LOG", (dr + "/nx.log").c_str(), 1);
 
-    // Clear any netplay vars a previous run may have left, then set only what the chosen mode needs. The direct-LAN
-    // modes are gone (the relay covers multiplayer), so NX_NET_HOST / NX_NET_JOIN / NX_NET_PORT are never set here.
+    // Clear any netplay vars a previous run may have left, then set only what the chosen mode needs. Online = the
+    // in-game lobby with this relay as its default: the lobby lists the rooms and picks the role (HOST/CLIENT), so
+    // the launcher sets neither NX_NET_ROOM nor NX_NET_HOST/NX_NET_JOIN.
     ::unsetenv("NX_NET_HOST");
     ::unsetenv("NX_NET_JOIN");
     ::unsetenv("NX_NET_PORT");
@@ -592,114 +572,12 @@ void launch() {
     if (g.mode == kModeRelay) {
         ::setenv("NX_NET_LOBBY", "1", 1);
         ::setenv("NX_NET_RELAY", g.relay.c_str(), 1);
-        ::setenv("NX_NET_ROOM", g.room.c_str(), 1);
     }
 
     set_status("Lanzando el juego...", true);
     char* argv[] = {const_cast<char*>(exe.c_str()), nullptr};
     ::execv(exe.c_str(), argv);
     set_status(std::string("No se pudo lanzar el juego: ") + std::strerror(errno), false);
-}
-
-// ---- the local relay server (netplay_relay) -----------------------------------------------------------------------
-// The launcher can start and stop the relay itself, so no second terminal is needed. Its pid is kept in relay.pid so
-// a relay left running by an earlier launcher instance can be adopted and stopped too; the relay outlives the launcher
-// (it is reparented, not killed) so peers can stay connected while the launcher is closed.
-pid_t g_relay_pid = -1;
-
-std::string relay_exe() { return data_root() + "/build/netplay_relay"; }
-std::string relay_pidfile() { return data_root() + "/relay.pid"; }
-
-// True while the tracked relay is alive. Reaps it when it is our child and has exited, so it does not linger.
-bool relay_running() {
-    if (g_relay_pid <= 0) return false;
-    int status;
-    pid_t r = ::waitpid(g_relay_pid, &status, WNOHANG);
-    if (r == g_relay_pid) {
-        g_relay_pid = -1;
-        return false;
-    }
-    if (r == 0) return true;  // our child, still running
-    // Not our child (adopted from relay.pid): liveness via signal 0.
-    if (::kill(g_relay_pid, 0) == 0) return true;
-    g_relay_pid = -1;
-    return false;
-}
-
-// Pick up a relay a previous launcher instance left running, so this one can show and stop it.
-void relay_adopt() {
-    std::ifstream f(relay_pidfile());
-    long pid = 0;
-    if (f >> pid && pid > 0) {
-        g_relay_pid = (pid_t)pid;
-        if (!relay_running()) g_relay_pid = -1;
-    }
-}
-
-void start_relay() {
-    if (relay_running()) {
-        set_status("El relay ya esta en marcha (" + g.relay_bind + ":" + g.relay_port + ")", false);
-        return;
-    }
-    std::string exe = relay_exe();
-    if (::access(exe.c_str(), X_OK) != 0) {
-        set_status("No encuentro el relay en " + exe + ". Compila el proyecto primero.", false);
-        return;
-    }
-    int port = std::atoi(g.relay_port.c_str());
-    if (port <= 0 || port > 65535) {
-        set_status("Puerto de relay no valido: " + g.relay_port, false);
-        return;
-    }
-    // Build everything the child needs BEFORE fork: between fork and execv the child may only make async-signal-safe
-    // calls, and std::string can allocate (another thread could hold the malloc lock at fork time).
-    std::string log_path = data_root() + "/relay.log";
-    std::string bind_val = g.relay_bind, port_val = g.relay_port;
-    char* argv[] = {const_cast<char*>(exe.c_str()),      const_cast<char*>("--bind"),
-                    const_cast<char*>(bind_val.c_str()), const_cast<char*>("--port"),
-                    const_cast<char*>(port_val.c_str()), const_cast<char*>("--quiet"), nullptr};
-    pid_t pid = ::fork();
-    if (pid < 0) {
-        set_status(std::string("No se pudo iniciar el relay: ") + std::strerror(errno), false);
-        return;
-    }
-    if (pid == 0) {
-        // Child: send the relay's output to relay.log, then become it. Only async-signal-safe calls from here.
-        int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) {
-            ::dup2(fd, STDOUT_FILENO);
-            ::dup2(fd, STDERR_FILENO);
-            ::close(fd);
-        }
-        ::execv(exe.c_str(), argv);
-        ::_exit(127);
-    }
-    g_relay_pid = pid;
-    {
-        std::ofstream pf(relay_pidfile());
-        if (pf) pf << pid;
-    }
-    set_status("Relay iniciado en " + g.relay_bind + ":" + g.relay_port + " (log: relay.log)", true);
-    g.dirty = true;
-}
-
-void stop_relay() {
-    if (g_relay_pid <= 0 || !relay_running()) {
-        set_status("El relay no esta en marcha", false);
-        ::remove(relay_pidfile().c_str());
-        g_relay_pid = -1;
-        return;
-    }
-    ::kill(g_relay_pid, SIGTERM);  // the relay exits on SIGTERM
-    g_relay_pid = -1;
-    ::remove(relay_pidfile().c_str());
-    set_status("Relay detenido", true);
-    g.dirty = true;
-}
-
-void toggle_relay() {
-    if (relay_running()) stop_relay();
-    else start_relay();
 }
 
 // ---- running a shell command in the background, streaming it into the log ---------------------------------------
@@ -816,7 +694,7 @@ void text_input(const char* s) {
     if (!s || g.focus < 0) return;
     std::string* target = field_ptr(g.focus);
     if (!target) return;
-    size_t cap = (g.focus == kHitRoom) ? 31 : 256;
+    size_t cap = 256;
     for (size_t i = 0; s[i];) {
         size_t len = utf8_len((unsigned char)s[i]);
         if ((unsigned char)s[i] >= 32 && (unsigned char)s[i] < 127 && target->size() + len <= cap)
@@ -914,9 +792,7 @@ void activate(int id) {
     }
     if (id == kHitKeysP1) { g.keys_p2 = false; g.capture = -1; g.dirty = true; return; }
     if (id == kHitKeysP2) { g.keys_p2 = true; g.capture = -1; g.dirty = true; return; }
-    if (id == kHitRelayToggle) { toggle_relay(); return; }
-    if (id == kHitRelay || id == kHitRoom || id == kHitRelayBind || id == kHitRelayPort || id == kHitRom ||
-        id == kHitKeys || id == kHitTKeys) {
+    if (id == kHitRelay || id == kHitRom || id == kHitKeys || id == kHitTKeys) {
         g.focus = id;
         g.dirty = true;
         return;
@@ -970,21 +846,6 @@ void present() {
 
 int main(int argc, char** argv) {
     ensure_keymap();
-    relay_adopt();  // show/allow stopping a relay a previous launcher instance left running
-    // Diagnostic (no window): start the relay, check the process comes up, stop it. Verifies the launcher can really
-    // run netplay_relay. Exits 0 when it started and stopped cleanly.
-    if (argc >= 2 && std::strcmp(argv[1], "--relay-selftest") == 0) {
-        g.relay_bind = "127.0.0.1";
-        g.relay_port = "27097";
-        start_relay();
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));  // let it exec and settle
-        bool up = relay_running();
-        std::printf("relay started: %s (pid %d)\n", up ? "si" : "NO", (int)g_relay_pid);
-        stop_relay();
-        bool still = relay_running();
-        std::printf("relay stopped: %s\n", still ? "NO" : "si");
-        return (up && !still) ? 0 : 1;
-    }
     // Headless layout check (like the debug menu's NX_DEBUG_MENU_DUMP): NX_LAUNCHER_DUMP=<dir> renders every tab to
     // a PPM and exits, with no window and no SDL, so the layout can be checked without a screen.
     if (const char* dir = std::getenv("NX_LAUNCHER_DUMP")) {
@@ -1004,7 +865,7 @@ int main(int argc, char** argv) {
             build_frame();
             dump("launcher_tab" + std::to_string(tab) + ".ppm");
         }
-        // The JUGAR tab in relay mode (the relay-server controls), as its own artifact.
+        // The JUGAR tab in online mode (relay address + lobby hint), as its own artifact.
         g.tab = kTabPlay;
         g.mode = kModeRelay;
         build_frame();
