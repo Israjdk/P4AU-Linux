@@ -24,6 +24,7 @@
 #include "platform.h"
 
 #include <nx/game.h>
+#include "netplay/netplay.h"
 #include "nvn_shaders.h"
 
 namespace nx::nvn {
@@ -706,6 +707,12 @@ void present_headless(uint64_t texture) {
 }
 
 void gpu_present(uint64_t texture, const int32_t* crop) {
+    // The netplay halt dot is drawn by the present pass: remake the swapchain once when a session halts (as the
+    // F1 menu's FPS toggle does), so the dot appears on the frozen picture instead of never.
+    static bool last_halted = false;
+    const bool halted = netplay::session_halted();
+    if (halted && !last_halted) present_pass_refresh();
+    last_halted = halted;
     plat::perf_hint_thread();  // the thread that presents takes part in the frame (perf_hint.cpp)
     std::lock_guard lk(g_gpu);
     PresentTimer timer;

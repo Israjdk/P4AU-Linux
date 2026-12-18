@@ -9,12 +9,17 @@
 // Network reliability:
 // - Remote inputs are buffered per frame (UDP can arrive out of order).
 // - Host sends FrameAdvance every frame so client never blocks.
-// - Peer disconnection detected after 5 seconds of silence (auto-disconnect).
-// - Desync is non-fatal: never disconnects, only logged occasionally.
+// - Peer disconnection detected after 5 seconds of silence: the session HOLDS (frames stay aligned, so a peer
+//   that is still running can re-join and resume exactly where it stopped) for a 30 s grace; past it the session
+//   ends and the game carries on alone.
+// - Desync (a state-hash mismatch, compared per battle frame on the game thread's cache): both peers freeze on
+//   the spot — the present pass marks it with a halt dot — until the user aborts (F1 menu) or a 30 s auto-resume
+//   ends the session. NX_DET_HASH_WORDS=1 shows which word diverged.
 // - Input prediction: if remote input for a frame is missing, use last known input
 //   to reduce perceived lag.
 // - Partial state sync: health and position sent every other frame to detect major desync.
-// - Auto-reconnect: if peer disconnects, attempt to reconnect every 5 seconds.
+// - Save-data hash: the peers exchange a hash of their bbsave.dat once the session is up; a mismatch is a loud
+//   warning (menu category, options and unlocks may not match), not fatal.
 // - Configurable port: NX_NET_PORT=<port> (default 27015).
 
 #pragma once
@@ -71,6 +76,17 @@ bool peer_connected();     // true if we have an active peer
 uint64_t net_packets_sent();
 uint64_t net_packets_received();
 uint64_t net_rtt_ns();  // estimated round-trip time in nanoseconds
+
+// Session health (desync / hold / abort). A desynced or held session freezes the game (on_frame blocks);
+// abort_session() ends it for good and the game carries on alone from the state it has. Once a session is over,
+// joins and accepts are ignored — a peer that boots fresh would be at another frame — so playing online again
+// means restarting both games.
+bool desynced();        // a state-hash mismatch was detected: frames are held
+bool session_halted();  // desynced() or holding for a silent peer
+bool save_mismatch();   // the peers' save-data hashes differ (a warning, not fatal)
+uint64_t my_save_hash();
+uint64_t peer_save_hash();
+void abort_session();
 
 // Partial state sync: health and position for both players
 struct PlayerState {

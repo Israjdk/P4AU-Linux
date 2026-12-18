@@ -15,6 +15,7 @@
 
 #include "debug_font.h"
 #include "keymap.h"
+#include "netplay/netplay.h"
 #include "nvn/nvn_vk.h"
 #include "platform.h"
 #include "users.h"
@@ -36,7 +37,7 @@ constexpr uint32_t kBad = 0xFFE86A6A;
 
 enum HitId {
     kHitTabUser = 1, kHitTabKeys = 2, kHitTabKeys2 = 3,
-    kHitFpsToggle = 4,
+    kHitFpsToggle = 4, kHitNet = 5,
     kHitSaveName = 10, kHitRevertName = 11, kHitCloseUser = 12,
     kHitDefaults = 30, kHitReload = 31, kHitCloseKeys = 32,
     kHitDefaults2 = 40, kHitReload2 = 41, kHitCloseKeys2 = 42,
@@ -281,6 +282,21 @@ void build_frame() {
     bool fps = nx::nvn::fps_overlay_wanted();
     button(kW - 16 - text_width(hint, 1) - 12 - 190, 10, 190, 26, fps ? "FPS: ACTIVADO" : "FPS: DESACTIVADO",
            kHitFpsToggle, fps, 1);
+    // NETPLAY: the session's state; clicking it aborts the session (the game carries on alone from its state).
+    std::string net_txt = "NET: sin sesion";
+    bool net_on = false;
+    if (netplay::desynced()) {
+        net_txt = "NET: DESYNC!";
+        net_on = true;
+    } else if (netplay::session_halted()) {
+        net_txt = "NET: ESPERANDO";
+        net_on = true;
+    } else if (netplay::active()) {
+        net_txt = "NET: " + std::to_string(netplay::net_rtt_ns() / 1'000'000) + "ms D" +
+                  std::to_string(netplay::input_delay());
+        net_on = true;
+    }
+    button(kW - 16 - text_width(hint, 1) - 12 - 190 - 12 - 160, 10, 160, 26, net_txt.c_str(), kHitNet, net_on, 1);
     tab_button(16, 50, 150, "USUARIO", g.tab == 0, kHitTabUser);
     tab_button(178, 50, 150, "TECLADO", g.tab == 1, kHitTabKeys);
     tab_button(340, 50, 150, "TECLADO P2", g.tab == 2, kHitTabKeys2);
@@ -424,6 +440,13 @@ void key_down(uint32_t scancode, bool repeat) {
 }
 
 void activate(int id) {
+    if (id == kHitNet) {
+        const bool was = netplay::active() || netplay::session_halted();
+        netplay::abort_session();
+        set_status(was ? "Netplay abortada: el juego sigue solo" : "Sin sesion de netplay", true);
+        g.dirty = true;
+        return;
+    }
     if (id == kHitFpsToggle) {
         bool on = !nx::nvn::fps_overlay_wanted();
         nx::nvn::set_fps_overlay(on);

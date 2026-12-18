@@ -14,6 +14,7 @@
 #include <cstring>
 #include <vector>
 
+#include "netplay/netplay.h"
 #include "nvn_vk.h"
 #include "platform.h"
 #include "touch_layout.h"
@@ -313,9 +314,9 @@ bool present_pass_wanted() {
 #endif
     }();
 #if defined(__ANDROID__)
-    return env_on || fps_overlay_wanted();  // the FPS overlay is drawn by the pass
+    return env_on || fps_overlay_wanted() || netplay::session_halted();  // the FPS overlay / halt dot: drawn by the pass
 #else
-    return env_on || fsr_on() || fps_overlay_wanted();  // FSR is a pass of this one
+    return env_on || fsr_on() || fps_overlay_wanted() || netplay::session_halted();  // FSR / halt dot: passes of this one
 #endif
 }
 
@@ -427,6 +428,12 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         uint32_t v = std::min<uint32_t>(fps, 99);
         uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
         shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
+    }
+    // The session is halted (a desync, or holding for a silent peer): a blinking dot top right marks the frozen
+    // picture. The details are in the log and the F1 menu.
+    if (netplay::session_halted() && count < kOverlayMax) {
+        const bool blink = (plat::monotonic_ns() / 400'000'000ull) % 2 == 0;
+        shapes[count++] = {0.962f, 0.052f, 0.014f, blink ? 0.95f : 0.25f, 0};
     }
     auto* dst = reinterpret_cast<float*>(ubo.ptr);
     for (size_t k = 0; k < count; k++)

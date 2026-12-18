@@ -26,6 +26,7 @@ constexpr uint8_t kMsgDisconnect = 8;
 constexpr uint8_t kMsgFrameAdvance = 9;   // host -> client: "I advanced to frame N"
 constexpr uint8_t kMsgPlayerState = 10;   // host/client: health/position sync
 constexpr uint8_t kMsgPong = 11;          // echoes a Ping's t_ns: the peer's RTT
+constexpr uint8_t kMsgSaveHash = 12;      // the peer's save-data hash, exchanged once a session is up
 
 struct MsgHdr {
     uint32_t magic;
@@ -88,6 +89,13 @@ struct StateHashMsg {
     uint64_t hash;
 };
 
+// The two peers must run the same save data (bbsave.dat: menu category, options, unlocks live there). Each side
+// hashes its saves once the session is up and exchanges the hashes; a mismatch is a loud warning, not fatal.
+struct SaveHashMsg {
+    MsgHdr hdr;
+    uint64_t hash;
+};
+
 // A ping carries the sender's clock; the peer answers with a Pong echoing it, and the sender measures the RTT.
 struct PingMsg {
     MsgHdr hdr;
@@ -128,6 +136,7 @@ constexpr size_t msg_min_bytes(uint8_t type) {
         case kMsgFrameAdvance: return sizeof(FrameAdvanceMsg);
         case kMsgPlayerState: return sizeof(PlayerStateMsg);
         case kMsgPong: return sizeof(PongMsg);
+        case kMsgSaveHash: return sizeof(SaveHashMsg);
         default: return 0;
     }
 }

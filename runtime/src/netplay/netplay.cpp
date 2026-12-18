@@ -13,9 +13,14 @@
 //   is ignored, so a stranger cannot inject inputs, fake a disconnect, or take a running game over.
 // - Remote inputs are buffered per frame (UDP can arrive out of order).
 // - Host sends FrameAdvance every frame so client never blocks.
-// - Peer disconnection detected after 5 seconds of silence (auto-disconnect).
-// - Desync is non-fatal: never disconnects, only logged occasionally. The state hash is computed on the game
-//   thread (on_frame) and compared per frame.
+// - Peer disconnection detected after 5 seconds of silence: the session HOLDS (frames stay aligned, so a peer
+//   that is still running can re-join and resume exactly where it stopped) for a 30 s grace; past it the session
+//   ends and the game carries on alone.
+// - Desync (a state-hash mismatch, compared per battle frame on the game thread's cache): both peers freeze on
+//   the spot — the present pass marks it with a halt dot — until the user aborts (F1 menu) or a 30 s auto-resume
+//   ends the session. NX_DET_HASH_WORDS=1 shows which word diverged.
+// - Save-data hash: the peers exchange a hash of their bbsave.dat once the session is up; a mismatch is a loud
+//   warning (menu category, options and unlocks may not match), not fatal.
 // - Input prediction: if remote input for a frame is missing, use the latest received input to reduce perceived
 //   lag.
 // - Partial state sync: health and position sent every other frame to detect major desync.
@@ -25,6 +30,7 @@
 
 #include "netplay.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -32,11 +38,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "netplay_proto.h"
 #include "relay_proto.h"
@@ -56,6 +65,7 @@ struct PadState {
 };
 uint64_t monotonic_ns();
 void sleep_ns(int64_t ns);
+std::string data_root() { return ""; }  // no save data in the standalone test: the save-hash exchange stays off
 // Netplay input API stubs (Linux-only in real build)
 void netplay_set_raw_input(int, const PadState&) {}
 bool netplay_latest_raw_input(int, PadState&) { return false; }
@@ -121,6 +131,12 @@ std::atomic<uint64_t> g_session_seed{0};
 std::atomic<uint32_t> g_local_seq{0};
 std::atomic<uint32_t> g_remote_seq{0};
 std::atomic<bool> g_desync{false};
+std::atomic<uint32_t> g_desync_frame{0};  // the frame the mismatch was detected at (log and diagnostics)
+std::atomic<bool> g_peer_hold{false};     // holding: the peer went silent, waiting for it to come back
+std::atomic<bool> g_session_over{false};  // ended for good: joins and accepts are ignored from now on
+std::atomic<uint64_t> g_hash_gate{6000};  // state hashes are exchanged from this frame on (NX_NET_HASH_GATE)
+std::atomic<bool> g_save_mismatch{false}; // the peers' save-data hashes differ (warning, not fatal)
+std::atomic<uint64_t> g_my_save_hash{0}, g_peer_save_hash{0};
 
 // Menu sync
 std::atomic<bool> g_my_ready{false};
@@ -220,6 +236,56 @@ constexpr uint64_t kConnectionTimeoutNs = 5'000'000'000ull;  // 5 seconds
 constexpr uint64_t kReconnectIntervalNs = 5'000'000'000ull;
 std::atomic<uint64_t> g_last_reconnect_attempt_ns{0};
 std::atomic<bool> g_reconnecting{false};
+
+// End the session for good: the game keeps running, alone, from the state it has. Joins and accepts are ignored
+// afterwards — a peer that boots fresh would be at another frame, and the two simulations cannot meet again
+// without a rollback — so playing online again means restarting both games.
+void end_session(const char* why) {
+    if (g_session_over.exchange(true)) return;
+    log("netplay: session over (%s)", why);
+    g_desync = false;
+    g_peer_hold = false;
+    g_active = false;
+    g_both_loaded = false;
+    g_reconnecting = false;
+    g_lockstep_cv.notify_all();
+}
+
+// ---- save-data hash ---------------------------------------------------------------------------
+// FNV-1a over every save's bbsave.dat under <data root>/user ("save", "save_<uid>", ...), sorted by path, each
+// path's length folded in: the two peers must run the same save data (the menu category, options and unlocks live
+// in bbsave.dat). 0 when there is no save data or no data root, and the exchange is then skipped. The game's
+// first boot creates the save, after netplay::start(): the network thread re-computes it for a minute before
+// giving up.
+uint64_t compute_save_hash() {
+    const std::string root = plat::data_root();
+    if (root.empty()) return 0;
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(root + "/user", ec)) {
+        if (!e.is_directory()) continue;
+        const std::string name = e.path().filename().string();
+        if (name.rfind("save", 0) != 0) continue;  // "save" and "save_<uid>"
+        const std::string f = (e.path() / "bbsave.dat").string();
+        if (std::filesystem::exists(f, ec)) files.push_back(f);
+    }
+    if (files.empty()) return 0;
+    std::sort(files.begin(), files.end());
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const std::string& f : files) {
+        h = (h ^ uint64_t(f.size())) * 0x100000001B3ull;
+        std::ifstream in(f, std::ios::binary);
+        if (!in) return 0;
+        char buf[8192];
+        for (;;) {
+            in.read(buf, sizeof buf);
+            const std::streamsize n = in.gcount();
+            for (std::streamsize k = 0; k < n; k++) h = (h ^ uint8_t(buf[k])) * 0x100000001B3ull;
+            if (n < std::streamsize(sizeof buf)) break;
+        }
+    }
+    return h;
+}
 
 // ---- socket helpers --------------------------------------------------------
 bool sock_init() {
@@ -416,6 +482,7 @@ const char* msg_type_name(uint8_t t) {
         case kMsgFrameAdvance: return "frame-advance";
         case kMsgPlayerState: return "player-state";
         case kMsgPong: return "pong";
+        case kMsgSaveHash: return "save-hash";
         default: return "unknown";
     }
 }
@@ -485,7 +552,8 @@ void net_thread() {
                 // while no session runs. A stranger must not take an active game over.
                 JoinMsg jm;
                 const bool ours = from_authenticated_peer(from, from_len);
-                if (g_host.load() && (ours || !g_active.load()) && msg_decode(buf, (size_t)n, jm)) {
+                if (g_host.load() && !g_session_over.load() && (ours || !g_active.load()) &&
+                    msg_decode(buf, (size_t)n, jm)) {
                     log("netplay: join from %s (seed=%llu)", sock_addr_str(from, from_len).c_str(),
                         (unsigned long long)jm.seed);
                     AcceptMsg am{};
@@ -504,13 +572,15 @@ void net_thread() {
                     g_remote_seq = 0;
                     g_active = true;
                     g_reconnecting = false;  // the session is back: stop the peer's re-join loop
+                    g_net_last_activity_ns = plat::monotonic_ns();
                     g_net_packets_sent++;
                 }
             } else if (hdr.type == kMsgAccept) {
                 // The client: only the host it set out to join may accept it (g_peer_addr is that host, set
                 // before this thread started), so an accept from anywhere else is not ours.
                 AcceptMsg am;
-                if (!g_host.load() && from_authenticated_peer(from, from_len) && msg_decode(buf, (size_t)n, am)) {
+                if (!g_host.load() && !g_session_over.load() && from_authenticated_peer(from, from_len) &&
+                    msg_decode(buf, (size_t)n, am)) {
                     log("netplay: accepted by host %s, my player=%u, seed=%llu", sock_addr_str(from, from_len).c_str(),
                         (unsigned)am.player_id, (unsigned long long)am.seed);
                     g_session_seed = am.seed;
@@ -523,6 +593,7 @@ void net_thread() {
                     g_remote_seq = 0;
                     g_active = true;
                     g_reconnecting = false;  // the session is back: stop our own re-join loop
+                    g_net_last_activity_ns = plat::monotonic_ns();
                     det::start_session(am.seed);
                     g_net_packets_received++;
                 }
@@ -588,19 +659,33 @@ void net_thread() {
                 if (!msg_decode(buf, (size_t)n, sh)) continue;
                 // Compare only against the hash of the very frame it was sent for: on_frame caches that frame's
                 // hash on the game thread, and a hash for any other frame says nothing about this device's state.
-                if (sh.hdr.frame >= 6000 && sh.hdr.frame == g_state_hash_frame.load()) {
+                if (sh.hdr.frame >= g_hash_gate.load() && sh.hdr.frame == g_state_hash_frame.load()) {
                     uint64_t local_hash = g_state_hash_cache.load();
                     if (sh.hash != 0 && local_hash != 0 && sh.hash != local_hash) {
                         g_desync_count.fetch_add(1);
-                        // Log desync only every 100 frames to avoid log spam
-                        if (g_desync_count.load() % 100 == 1) {
-                            log("netplay: state desync at frame %u (count %d, non-fatal)",
-                                sh.hdr.frame, g_desync_count.load());
+                        // A mismatch freezes the session (on_frame holds both peers): loud, once, with both hashes.
+                        if (!g_desync.exchange(true)) {
+                            g_desync_frame = sh.hdr.frame;
+                            log("netplay: !!! DESYNC at frame %u: local %016llx != peer %016llx — HOLDING both "
+                                "peers. Abort from the F1 menu; a 30 s auto-resume ends the session. "
+                                "NX_DET_HASH_WORDS=1 shows which word diverged.",
+                                sh.hdr.frame, (unsigned long long)local_hash, (unsigned long long)sh.hash);
                         }
                     } else if (sh.hash == local_hash) {
                         g_desync_count = 0;  // reset on match
                     }
                 }
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
+            } else if (hdr.type == kMsgSaveHash) {
+                SaveHashMsg smh;
+                if (!msg_decode(buf, (size_t)n, smh)) continue;
+                g_peer_save_hash = smh.hash;
+                if (smh.hash != 0 && g_my_save_hash.load() != 0 && smh.hash != g_my_save_hash.load() &&
+                    !g_save_mismatch.exchange(true))
+                    log("netplay: WARNING: the peers' save data differ (mine %016llx, the peer's %016llx): menu "
+                        "category, options and unlocks may not match — sync bbsave.dat or expect desyncs.",
+                        (unsigned long long)g_my_save_hash.load(), (unsigned long long)smh.hash);
                 g_net_last_activity_ns = plat::monotonic_ns();
                 g_net_packets_received++;
             } else if (hdr.type == kMsgPing) {
@@ -650,11 +735,12 @@ void net_thread() {
                 g_net_last_activity_ns = plat::monotonic_ns();
                 g_net_packets_received++;
             } else if (hdr.type == kMsgDisconnect) {
+                // The peer said goodbye (it is exiting): the session is over. A restart would boot fresh at
+                // another frame, so joining again is not possible — end_session makes that explicit.
                 log("netplay: peer disconnected");
-                g_active = false;
-                g_both_loaded = false;
-                g_reconnecting = true;
-                g_last_reconnect_attempt_ns = 0;  // immediate retry
+                end_session("the peer left");
+                g_net_last_activity_ns = plat::monotonic_ns();
+                g_net_packets_received++;
             }
         }
 
@@ -669,7 +755,7 @@ void net_thread() {
             // thread, and the frame tag lets the peer compare like with like.
             uint32_t hash_frame = g_state_hash_frame.load();
             uint64_t hash = g_state_hash_cache.load();
-            if (hash_frame >= 6000 && hash != 0) {
+            if (hash_frame >= g_hash_gate.load() && hash != 0) {
                 StateHashMsg sh{};
                 sh.hdr.magic = kMagic;
                 sh.hdr.type = kMsgStateHash;
@@ -695,6 +781,27 @@ void net_thread() {
                     psm.y = g_my_state.y;
                 }
                 if (net_send_peer(&psm, sizeof(psm))) g_net_packets_sent++;
+            }
+
+            // Save-data hash: the save is created by the game's first boot (after start()), so re-compute it
+            // every 2 s for a minute; once known, send it until the peer's answers. A mismatch is a warning,
+            // logged once when it arrives.
+            static uint64_t last_sh_ns = 0;
+            static uint64_t sh_tries = 0;
+            const uint64_t sh_now = plat::monotonic_ns();
+            if (g_peer_save_hash.load() == 0 && sh_tries < 60 && sh_now - last_sh_ns >= 2'000'000'000ull) {
+                last_sh_ns = sh_now;
+                sh_tries++;
+                if (g_my_save_hash.load() == 0) g_my_save_hash = compute_save_hash();
+                if (g_my_save_hash.load() != 0) {
+                    SaveHashMsg smh{};
+                    smh.hdr.magic = kMagic;
+                    smh.hdr.type = kMsgSaveHash;
+                    smh.hdr.seq = g_local_seq++;
+                    smh.hdr.frame = (uint32_t)cur_frame;
+                    smh.hash = g_my_save_hash.load();
+                    if (net_send_peer(&smh, sizeof(smh))) g_net_packets_sent++;
+                }
             }
         }
 
@@ -987,7 +1094,14 @@ void start() {
         uint16_t port = static_cast<uint16_t>(std::atoi(port_env));
         if (port > 0) g_net_port = port;
     }
-    log("netplay: input delay = %d frames, port = %u", g_input_delay.load(), g_net_port.load());
+    // The frame state hashes start being exchanged: 6000 in the game (the battle is running by then — the state
+    // words outside a fight are meaningless). NX_NET_HASH_GATE lowers it for tests.
+    if (const char* gate_env = std::getenv("NX_NET_HASH_GATE")) {
+        const int gate = std::atoi(gate_env);
+        if (gate >= 0) g_hash_gate = uint32_t(gate);
+    }
+    log("netplay: input delay = %d frames, port = %u, hash gate = %u", g_input_delay.load(), g_net_port.load(),
+        g_hash_gate.load());
 
     sock_create_udp();
     if (g_sock_v4 == INVALID_SOCK && g_sock_v6 == INVALID_SOCK) {
@@ -1242,6 +1356,20 @@ bool on_frame() {
         return true;
     }
 
+    // A state-hash mismatch (g_desync): freeze. The picture on screen is the last presented one, marked by the
+    // present pass's halt dot; the user aborts from the F1 menu (netplay::abort_session), or a 30 s auto-resume
+    // ends the session and the game carries on alone from the state it has. Both peers detect the same mismatch
+    // (they compare like with like, per frame) and freeze together.
+    if (g_desync.load()) {
+        constexpr uint64_t kDesyncResumeNs = 30'000'000'000ull;
+        const uint64_t t0 = plat::monotonic_ns();
+        while (g_desync.load() && g_active.load() && plat::monotonic_ns() - t0 < kDesyncResumeNs)
+            plat::sleep_ns(50'000'000);
+        if (g_desync.load()) end_session("desync unresolved after 30 s");
+        g_should_advance = true;
+        return true;
+    }
+
     uint32_t current_frame = (uint32_t)g_frame.load();
     g_lockstep_frame = current_frame;
 
@@ -1276,15 +1404,31 @@ bool on_frame() {
     g_state_hash_cache = state_hash();
     g_state_hash_frame = current_frame;
 
-    // Check for peer disconnection (no packets for 5 seconds)
+    // The peer went silent (no packets for 5 s): HOLD the session instead of dropping to standalone — the frames
+    // stay aligned, so a peer that is still running (a blip, a reload) can re-join (the client's net thread
+    // re-sends its join every 5 s while reconnecting) and play resumes exactly where it stopped. Past a 30 s
+    // grace the session ends for good and the game carries on alone: a peer that boots fresh would be at another
+    // frame, and the two simulations cannot meet again without a rollback.
     if (peer_disconnected()) {
-        log("netplay: peer disconnected (no activity for %llu ms)",
-            kConnectionTimeoutNs / 1'000'000ull);
-        // Drop back to standalone: never hold frames without a peer (that would freeze the game).
-        g_active = false;
-        g_both_loaded = false;
-        g_reconnecting = true;
-        g_last_reconnect_attempt_ns = 0;  // immediate retry
+        if (!g_peer_hold.exchange(true)) {
+            log("netplay: peer silent for 5 s — holding the session (up to 30 s) for it to re-join; "
+                "F1 menu: abort");
+            g_reconnecting = true;
+        }
+        constexpr uint64_t kHoldGraceNs = 30'000'000'000ull;
+        const uint64_t t0 = plat::monotonic_ns();
+        while (g_active.load() && !g_session_over.load() && peer_disconnected() &&
+               plat::monotonic_ns() - t0 < kHoldGraceNs)
+            plat::sleep_ns(50'000'000);
+        if (!g_active.load() || g_session_over.load()) {
+            g_peer_hold = false;
+        } else if (peer_disconnected()) {
+            end_session("the peer stayed away for 30 s");
+            g_peer_hold = false;
+        } else if (g_peer_hold.exchange(false)) {
+            log("netplay: peer back — resuming");
+            g_reconnecting = false;
+        }
         g_should_advance = true;
         return true;
     }
@@ -1408,7 +1552,6 @@ bool on_frame() {
     }
 
     g_should_advance = true;
-    g_desync = false;
     return true;  // advance frame: g_frame++ and det::on_present() will run
 }
 
@@ -1451,6 +1594,32 @@ uint64_t net_packets_received() {
 
 uint64_t net_rtt_ns() {
     return g_net_rtt_ns.load();
+}
+
+// ---- session health (desync / hold / abort): see netplay.h ------------------------------------
+bool desynced() {
+    return g_desync.load();
+}
+
+bool session_halted() {
+    return g_desync.load() || g_peer_hold.load();
+}
+
+bool save_mismatch() {
+    return g_save_mismatch.load();
+}
+
+uint64_t my_save_hash() {
+    return g_my_save_hash.load();
+}
+
+uint64_t peer_save_hash() {
+    return g_peer_save_hash.load();
+}
+
+void abort_session() {
+    if (!g_active.load() && !g_desync.load() && !g_peer_hold.load()) return;  // nothing to abort
+    end_session("aborted by the user");
 }
 
 // ---- Player state sync -----------------------------------------------------

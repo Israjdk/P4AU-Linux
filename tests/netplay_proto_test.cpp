@@ -45,14 +45,14 @@ int main() {
     // Every known type needs at least a header, and its struct's exact size; unknown types are dropped.
     const uint8_t known[] = {kMsgDiscover, kMsgJoin,    kMsgAccept, kMsgInput,
                              kMsgReady,    kMsgStateHash, kMsgPing, kMsgDisconnect,
-                             kMsgFrameAdvance, kMsgPlayerState, kMsgPong};
+                             kMsgFrameAdvance, kMsgPlayerState, kMsgPong, kMsgSaveHash};
     for (uint8_t t : known) {
         CHECK(msg_min_bytes(t) > 0);
         CHECK(msg_min_bytes(t) >= sizeof(MsgHdr));
     }
     CHECK(msg_min_bytes(kMsgDisconnect) == sizeof(MsgHdr));  // the only type that is just a header
     CHECK(msg_min_bytes(0) == 0);
-    CHECK(msg_min_bytes(kMsgPong + 1) == 0);
+    CHECK(msg_min_bytes(kMsgSaveHash + 1) == 0);
     CHECK(msg_min_bytes(255) == 0);
 
     // Handshake vs session classification: only the three setup messages are handshake; everything else belongs
@@ -154,6 +154,12 @@ int main() {
         // Disconnect is just a header.
         MsgHdr m{kMagic, kMsgDisconnect, {0}, 11, 0};
         roundtrip(kMsgDisconnect, m);
+    }
+    {
+        SaveHashMsg m{};
+        m.hdr = {kMagic, kMsgSaveHash, {0}, 12, 0};
+        m.hash = 0x9E3779B97F4A7C15ull;
+        roundtrip(kMsgSaveHash, m);
     }
 
     if (g_failures) {
