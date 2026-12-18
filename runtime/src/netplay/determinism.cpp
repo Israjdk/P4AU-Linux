@@ -308,8 +308,13 @@ void on_present() {
     // protocol in docs/netplay-rollback.md).
     static const std::vector<std::pair<std::string, uint64_t>> snap_loads = parse_snap_list("NX_SNAP_LOAD");
     for (const auto& [path, frame] : snap_loads)
-        if (frame == g_frame.load() && netplay::snapshot_load_file(path))
-            log("det: frame %llu: snapshot loaded from %s", (unsigned long long)g_frame.load(), path.c_str());
+        if (frame == g_frame.load()) {
+            if (netplay::snapshot_load_file(path))
+                log("det: frame %llu: snapshot loaded from %s", (unsigned long long)g_frame.load(), path.c_str());
+            else
+                log("det: frame %llu: snapshot load FAILED from %s (missing, magic/version, size or a range moved)",
+                    (unsigned long long)g_frame.load(), path.c_str());
+        }
     static const uint64_t hash_every = [] {
         const char* e = std::getenv("NX_DET_HASH_EVERY");
         return e ? std::strtoull(e, nullptr, 10) : 0ull;
