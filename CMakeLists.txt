@@ -395,29 +395,28 @@ if(EXISTS "${NX_OPUS_DIR}/CMakeLists.txt")
     target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_OPUS)
 endif()
 
-# FFmpeg (LGPL/GPL) for software movie decoding on PC/Linux (H.264/AAC in P4AU's MP4 films).
+# FFmpeg (LGPL/GPL) is required for software movie decoding on Linux (H.264/AAC in P4AU's MP4 films).
 # The system FFmpeg dev packages provide libavcodec, libavformat, libavutil, libswscale, libswresample.
-if(NOT ANDROID)
-    find_package(PkgConfig QUIET)
-    if(PKG_CONFIG_FOUND)
-        pkg_check_modules(FFMPEG QUIET libavcodec libavformat libavutil libswscale libswresample)
-        if(FFMPEG_FOUND)
-            # FFmpeg libraries need correct link order to resolve circular deps:
-            # avformat -> avcodec -> avutil, swresample -> avutil
-            # swscale -> avutil
-            target_link_libraries(${NX_GAME} PRIVATE
-                avformat avcodec swscale swresample avutil
-                avcodec avutil swresample avutil
-            )
-            target_include_directories(${NX_GAME} PRIVATE ${FFMPEG_INCLUDE_DIRS})
-            target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_FFMPEG)
-            message(STATUS "FFmpeg found: avformat avcodec swscale swresample avutil")
-        else()
-            message(WARNING "FFmpeg dev packages not found (libavcodec-dev etc.): movie decoding will be black frames")
-        endif()
-    else()
-        message(WARNING "pkg-config not found: cannot locate FFmpeg")
+if(UNIX AND NOT ANDROID)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG QUIET libavcodec libavformat libavutil libswscale libswresample)
+    if(NOT FFMPEG_FOUND)
+        message(FATAL_ERROR
+            "FFmpeg development libraries not found (libavcodec, libavformat, libavutil, libswscale, libswresample). "
+            "Debian/Ubuntu: sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev. "
+            "Arch: sudo pacman -S ffmpeg. Fedora: sudo dnf install ffmpeg-free-devel (or ffmpeg-devel from RPM Fusion). "
+            "Or run: bash tools/setup_linux.sh --system")
     endif()
+    # FFmpeg libraries need correct link order to resolve circular deps:
+    # avformat -> avcodec -> avutil, swresample -> avutil
+    # swscale -> avutil
+    target_link_libraries(${NX_GAME} PRIVATE
+        avformat avcodec swscale swresample avutil
+        avcodec avutil swresample avutil
+    )
+    target_include_directories(${NX_GAME} PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_FFMPEG)
+    message(STATUS "FFmpeg found: avformat avcodec swscale swresample avutil")
 endif()
 
 # P4AU import on the phone (games/p4au/import, ImportActivity)

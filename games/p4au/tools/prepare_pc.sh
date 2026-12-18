@@ -6,8 +6,8 @@
 # Usage: games/p4au/tools/prepare_pc.sh <prod.keys> <title.keys> <game.nsp|.xci> [--skip-import]
 #   --skip-import   reuse the existing private/p4au (only recomp/shaders)
 # Needs: the host importer built (cmake -S android/wonder/importer -B private/build/importer && ninja -C ...),
-#   the venv (tools/setup_android_linux.sh --skip-sdk), .NET SDK 10 + the Ryubing checkout in
-#   private/third_party (setup downloads both), and `patch`.
+#   the Python venv, .NET SDK 10, Vulkan-Headers/libopus and the Ryubing checkout in private/third_party
+#   (bash tools/setup_linux.sh downloads all of them), FFmpeg dev libs for the later build, and `patch`.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"

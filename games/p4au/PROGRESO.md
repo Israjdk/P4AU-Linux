@@ -540,7 +540,7 @@ buffer RGBA propio) para configurar, instalar y arrancar el juego sin terminal. 
   `prepare_pc.sh <keys> <title.keys> <rom> [--skip-import] && build_pc.sh` en un hilo y muestra la salida: importa el
   NSP, recompila main/sdk, traduce los shaders a SPIR-V y compila. Casilla "omitir importacion" para solo recompilar +
   shaders sin reimportar los ~15 GB. Avisa (sin bloquear) si falta el entorno de una sola vez (`private/venv`,
-  `private/third_party/dotnet`, de `tools/setup_android_linux.sh`). Las rutas van citadas para shells (`shell_quote`).
+  `private/third_party/dotnet`, de `tools/setup_linux.sh`). Las rutas van citadas para shells (`shell_quote`).
 
 No enlaza el runtime del juego: solo `keymap.cpp` + SDL3. Atajo para compilarlo y arrancarlo:
 `games/p4au/tools/launcher_gui.sh`. Verificacion sin pantalla: `NX_LAUNCHER_DUMP=<dir>` vuelca cada pestana (y el

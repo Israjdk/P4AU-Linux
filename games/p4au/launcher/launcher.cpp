@@ -663,9 +663,9 @@ void start_prepare() {
     std::string venv = std::string(NX_SOURCE_DIR) + "/private/venv/bin/python";
     std::string dotnet = std::string(NX_SOURCE_DIR) + "/private/third_party/dotnet/dotnet";
     if (::access(venv.c_str(), X_OK) != 0)
-        lines.push_back("Aviso: falta private/venv (ejecuta tools/setup_android_linux.sh).");
+        lines.push_back("Aviso: falta private/venv (ejecuta tools/setup_linux.sh).");
     if (::access(dotnet.c_str(), X_OK) != 0)
-        lines.push_back("Aviso: falta private/third_party/dotnet (ejecuta tools/setup_android_linux.sh).");
+        lines.push_back("Aviso: falta private/third_party/dotnet (ejecuta tools/setup_linux.sh).");
     set_status("Preparando e instalando... (varios minutos la primera vez)", true);
     // Wrap the whole chain so prepare_pc.sh's stderr is captured too, not just build_pc.sh's.
     run_command("(" + cmd + ") 2>&1", lines);

@@ -141,8 +141,7 @@ En el build recompilado de PC, la "CPU" del invitado son registros del anfitrió
 snapshot. El plan: **aparcar** el hilo principal en el runtime durante el present (guardando su contexto), y al
 rebobinar: restaurar memoria + contadores, devolver el contexto guardado al hilo —que reanuda desde el PC
 grabado— y re-simular N frames con la entrada corregida (render solo del último frame; el present pass ya puede
-saltar draws). Con NCE (Android) el hilo es código ARM64 real: la misma idea exige contexto por señal/trampolín,
-por lo que la fase 3 se dirige primero al build recompilado.
+saltar draws).
 
 ### Fase 4
 

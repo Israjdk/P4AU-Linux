@@ -145,7 +145,7 @@ consulta de salas usa el mismo protocolo que cubre `relay_list`.
   el log, que el juego está intentando su online y que para jugar en red se use el lobby del launcher.
 - **Semilla de sesión**: el host genera una por sesión y la lleva en el `Accept` — los dos peers hacen
   `det::start_session` con la misma semilla (el `NX_DET_SEED` manual es solo para pruebas fuera del netplay).
-- **Frame skipping** ("Saltar cuadros si va lento" en Android): compatible — solo cambia lo que se dibuja,
+- **Frame skipping**: compatible — solo cambia lo que se dibuja,
   nunca la memoria del juego (`nvn_queue.cpp`), así que un peer que salta se mantiene al día con el que no.
 - **Controles en el netplay**: el input de cada jugador es su slot "local" de hardware: 0 = teclado 1 + mando
   1 (por defecto); 1 = mando 2 + teclado P2 (`keymap2.txt`, pestaña "TECLADO P2" del menú F1) → ese cliente

@@ -1,21 +1,20 @@
-# Persona 4 Arena Ultimax — native port for Android and Linux/PC
+# Persona 4 Arena Ultimax — native port for Linux/PC
 
-An unofficial fan port that runs **your own copy** of Persona 4 Arena Ultimax (Nintendo Switch) natively on Android
-and Linux/PC. It is **not an emulator**: the game's own code is either executed natively on AArch64 Android through a
-lightweight loader (`NX_NCE`) or rebuilt statically from the Switch dump (AArch64 → C++) for Linux/PC. The Switch
-runtime services, audio, input and NVN graphics API are reimplemented by the shared **SwitchGamesRecomp** runtime,
-with **Vulkan** for graphics.
+An unofficial fan port that runs **your own copy** of Persona 4 Arena Ultimax (Nintendo Switch) natively on
+**Linux/PC**. This is a **Linux-only fork**. It is **not an emulator**: the game's AArch64 code is statically
+recompiled from the Switch dump to C++ and runs on the host CPU, while the shared **SwitchGamesRecomp** runtime
+reimplements the Switch services, audio, input and the NVN graphics API over **Vulkan**.
 
 > [!IMPORTANT]
-> **No game files are included, here or in the APK.** This repository and its releases hold no game code, assets,
-> shaders, keys or firmware. You need your own legally dumped copy of the game (v1.0.0, tested with the US release
+> **No game files are included.** This repository and its releases hold no game code, assets, shaders, keys or
+> firmware. You need your own legally dumped copy of the game (v1.0.0, tested with the US release
 > `010075A016A3A000`) and your own `prod.keys` (and `title.keys`). How to dump them from your console is not covered
 > here. Please do not ask for game files or keys.
 
 > [!NOTE]
-> **Multiplayer / online:** local play is included on Android; the Linux/PC build also has **LAN netplay** and an
-> **experimental online mode through a private relay** with rooms and an in-game lobby. It is still in testing phase
-> and does not use centralized matchmaking servers. See [Multiplayer: LAN and online with relay](#multiplayer-lan-and-online-with-relay).
+> **Multiplayer / online:** includes local play, **LAN netplay** and an **experimental online mode through a private
+> relay** with rooms and an in-game lobby. It is still in testing phase and does not use centralized matchmaking
+> servers. See [Multiplayer: LAN and online with relay](#multiplayer-lan-and-online-with-relay).
 
 Persona 4 Arena Ultimax is © ATLUS / © SEGA, developed by Arc System Works. This is an unofficial fan project, not
 affiliated with or endorsed by ATLUS, SEGA, Arc System Works or Nintendo.
@@ -42,24 +41,18 @@ affiliated with or endorsed by ATLUS, SEGA, Arc System Works or Nintendo.
 | --- | --- |
 | ![Selección de capítulo](docs/media/p4au/p4au_story_select.png) | ![Apertura](docs/media/p4au/p4au_opening_aigis.png) |
 
-Launcher captures are rendered with `NX_LAUNCHER_DUMP`; game captures are real frames dumped by the Linux/PC build
+Launcher captures are rendered with `NX_LAUNCHER_DUMP`; game captures are real frames dumped by the Linux build
 (`NX_HEADLESS=1`, `NX_DUMP_FRAMES`). There is also an HTML gallery in
 [`docs/media/p4au/index.html`](docs/media/p4au/index.html).
 
 ## Status
 
-- **Android (arm64):** menus, Arcade, Story (with visual-novel scenes), Versus, sound and films work. Tested on a
-  moto g54 5G (MediaTek Dimensity 7020, 8 GB) and a Lenovo Tab M11 (Snapdragon 680 / Adreno 610). P4AU logic counts
-  frames, so phones that cannot draw 60 fps in fights use frame skipping to keep normal speed.
 - **Linux/PC:** runs at 60 fps and includes a graphical SDL3 launcher, installation/building from the GUI, keyboard
   remapping for two players, LAN netplay and the relay/lobby online mode.
 - **Netplay / online relay / rollback:** experimental and still in testing phase. Reports are welcome in
-  [Issues](../../issues); include your OS/phone model, what happened, and the log (**Export logs** on Android or
-  `private/p4au/nx.log` on PC).
+  [Issues](../../issues); include your Linux distribution/GPU, what happened, and the log `private/p4au/nx.log`.
 
 ## How it works
-
-### Linux/PC build
 
 The Linux/PC build is a **static recompilation** of your own Switch dump:
 
@@ -70,21 +63,8 @@ The Linux/PC build is a **static recompilation** of your own Switch dump:
    the P4AU-specific code in `games/p4au/`.
 3. The runtime (from [Super Mario Bros. Wonder Recomp](https://github.com/BelmanteGu/SuperMarioWonderRecomp), MIT)
    reimplements Switch services, audio (including `hwopus` with libopus and the SDK 12 AudioRenderer), input, movies
-   (FFmpeg H.264/AAC) and NVN over **Vulkan**.
+   (software H.264/AAC decoding with **FFmpeg**) and NVN over **Vulkan**.
 4. Everything derived from the game or your keys stays in `private/` (gitignored) and is never published.
-
-### Android build
-
-The Android APK holds no game code and reads your game file in place:
-
-- **Native execution (the loader).** It reads `main` and `sdk` from your game file's ExeFS, maps and links them as the
-  Switch loader would, and runs them on the phone's AArch64 CPU (`runtime/src/nce/`). System calls and a few
-  instructions are patched to small stubs; Switch library calls go to the runtime's implementations.
-- **The game file, read in place.** The NSP/XCI is opened with your keys and files are decrypted on the fly as the
-  game reads them (`runtime/src/game_image.cpp`).
-- **Shaders** are translated once on the phone to SPIR-V and compiled into a native library (`libspirvharness.so`).
-- **P4AU-specific pieces** (`games/p4au/`): fighting-game controls, a second local player, frame skipping, the
-  native loader and Android UI. The APK uses the `NX_NCE` native build, so it contains no game code.
 
 ### AI and testing phase
 
@@ -191,8 +171,8 @@ Environment variables for manual/advanced use:
 Session behavior and current limits:
 
 - **Desync:** a differing state hash during a fight freezes both peers in place with a blinking dot at the top right;
-  the log records both hashes. The **NETPLAY** button in the F1 debug menu (Linux) aborts the session; otherwise it
-  ends itself after 30 seconds and the game continues alone.
+  the log records both hashes. The **NETPLAY** button in the F1 debug menu aborts the session; otherwise it ends
+  itself after 30 seconds and the game continues alone.
 - **Silent peer:** after 5 s without packets the session holds for up to 30 s while frames stay aligned; the client
   retries joining every 5 s and can resume exactly where it stopped. An explicit disconnect ends the session.
 - **No rejoin after a finished session:** restart both games to play online again.
@@ -212,11 +192,58 @@ More technical details: [docs/netplay-relay.md](docs/netplay-relay.md) and
 [docs/netplay-rollback.md](docs/netplay-rollback.md). Tests: `ctest -R netplay`, `ctest -R relay_list`, plus
 `netplay_test` modes `relay`, `desync` and `soak`.
 
-## Linux/PC build and run
+## Linux dependencies
 
-Requirements: clang/clang++, CMake, Ninja, SDL3, Vulkan headers (1.4.357), and the one-time environment from
-`tools/setup_android_linux.sh --skip-sdk` (venv, importer, .NET 10 and the Ryubing/Ryujinx checkout in
-`private/third_party`). Then:
+Tested on x86-64 Linux with Vulkan 1.3. Required system packages:
+
+| Dependency | Purpose |
+| --- | --- |
+| `clang` / `clang++`, `cmake` (3.25+), `ninja`, `pkg-config`, `patch`, `git`, `curl`, `tar`, `xz` | Build toolchain and setup |
+| `SDL3` development files | Window, input, audio and the graphical launcher |
+| Vulkan loader + headers 1.4.357 (setup downloads the exact headers into `private/third_party/`) | NVN → Vulkan runtime |
+| **FFmpeg development libraries** (`libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`) | **Required video/movie dependency:** decodes P4AU's H.264/AAC MP4 opening movies on Linux (FFmpeg 6+ recommended) |
+| Python 3 + `venv` (`capstone lz4 zstandard fonttools`) | Importer/recompiler and shader tools |
+| `.NET SDK 10` + Ryubing/Ryujinx shader translator source | Maxwell → SPIR-V shader translation (downloaded by `setup_linux.sh`) |
+| `libopus 1.5.2` | `hwopus` audio decoder (downloaded by `setup_linux.sh`) |
+
+Install the system packages with your distribution's package manager:
+
+```bash
+# Debian / Ubuntu (if libsdl3-dev is unavailable in your release, build SDL3 from source, see docs/BUILD.md)
+sudo apt install build-essential clang cmake ninja-build pkg-config patch git curl tar xz-utils \
+    python3 python3-venv libsdl3-dev libvulkan1 libvulkan-dev \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev spirv-tools
+
+# Arch Linux / CachyOS / Manjaro
+sudo pacman -S --needed base-devel clang cmake ninja pkgconf patch git curl tar xz \
+    python sdl3 vulkan-icd-loader vulkan-headers ffmpeg spirv-tools
+
+# Fedora (for full FFmpeg codecs you may need ffmpeg-devel from RPM Fusion instead of ffmpeg-free-devel)
+sudo dnf install clang cmake ninja-build pkgconf-pkg-config patch git curl tar xz \
+    python3 SDL3-devel vulkan-loader vulkan-devel ffmpeg-free-devel spirv-tools
+```
+
+Or let the setup script detect your package manager and install them:
+
+```bash
+bash tools/setup_linux.sh --system   # installs system packages (asks for sudo) + private tools
+```
+
+Without `--system` it only prepares the user-space tools under `private/` (Python venv, Vulkan-Headers 1.4.357,
+libopus 1.5.2, .NET SDK 10.0.401 and the Ryubing checkout) and checks that FFmpeg/SDL3 are present:
+
+```bash
+bash tools/setup_linux.sh
+```
+
+**FFmpeg is mandatory for the Linux build.** CMake finds it with `pkg-config` and fails with a clear message if the
+development libraries are missing; without them movies cannot be decoded. Verify with:
+
+```bash
+pkg-config --modversion libavcodec libavformat libavutil libswscale libswresample
+```
+
+## Linux build and run
 
 ```bash
 # One-time: import your own dump, recompile main/sdk, translate shaders (~15.5 GB in private/p4au)
@@ -234,49 +261,13 @@ If `private/p4au` is already prepared, only `build_pc.sh` is needed to rebuild. 
 `NX_OPT3=ON` and `NX_LTO=ON` are opt-in and do not change floating-point determinism
 (`-ffp-contract=off` stays enabled).
 
-## Android install
-
-1. Copy your **Persona 4 Arena Ultimax** `.nsp` (or `.xci`) and your `prod.keys` to the phone (Download is fine).
-   The port targets version 1.0.0 (v0), tested with the US release (`010075A016A3A000`).
-2. Install the APK from [Releases](../../releases) (allow installing apps from your browser or file manager).
-3. Open it and allow "All files access".
-4. **Game file (.nsp / .xci) → Choose**: pick your game. **Keys (prod.keys) → Choose**: pick your `prod.keys` (you
-   can pick `prod.keys` and `title.keys` together). Keys stay in the app's private storage.
-5. Press **Prepare & Play**: the first time it translates the game's shaders on the phone (a few minutes, once).
-   After that the button says **Play**.
-
-Keep the game file where it is: every start reads it (~16 GB free for the file, a little more for shaders).
-
-### Android options
-
-- **Resolution:** 720p (recommended) or 1080p.
-- **Fullscreen:** "Yes (stretch)" fills tall screens without side bars.
-- **Skip frames when slow:** leave on **Automatic**. If fights fall behind, the game draws one of every two frames so
-  fights keep normal speed; fast phones never skip.
-- **On-screen controls**, size, opacity and position (layout editor). Bluetooth controllers also work.
-- Custom GPU drivers (Turnip), save import/export, log export, and a home-screen shortcut with your own picture.
-
-## Building the Android APK
-
-Use the same toolchain as the [P5R port](https://github.com/Brandon04Gonzalez/p5r-android#building-the-apk), plus
-libopus 1.5.2 in `private\third_party\opus-1.5.2`:
-
-```powershell
-curl.exe -L -o private\third_party\opus-1.5.2.tar.gz https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
-tar -xzf private\third_party\opus-1.5.2.tar.gz -C private\third_party
-games\p4au\tools\build_android.cmd -Nce   # -> private\p4au\apk_nce\p4au.apk; -Install installs via adb
-```
-
-On Linux/macOS use `android/build_apk.sh` with the Android SDK/NDK 28.2.
-
 ## Credits and license
 
 - Runtime: [SwitchGamesRecomp / Super Mario Bros. Wonder Recomp](https://github.com/BelmanteGu/SuperMarioWonderRecomp)
   by BelmanteGu (Projeto Belmante), MIT.
 - Shader translation: Ryujinx's shader translator (Ryubing), MIT.
+- Video decoding: [FFmpeg](https://ffmpeg.org/) (libavcodec, libavformat, libavutil, libswscale, libswresample).
 - Opus decoding: [libopus](https://opus-codec.org/) (BSD-3-Clause).
-- Custom GPU drivers: [libadrenotools](https://github.com/bylaws/libadrenotools) (BSD-2-Clause).
-- The native-execution idea is the one Switch emulators call NCE; this implementation is written for this runtime.
 - Like the upstream project, this port was written with a lot of AI assistance directed and tested by a human, and the
   LAN/online netplay, relay, lobby, rollback tooling and Linux launcher were built with free AI models and remain in
   testing phase.
@@ -288,21 +279,19 @@ MIT License, see [LICENSE](LICENSE). Third-party notices: [THIRD_PARTY_NOTICES.m
 ## En español
 
 Port no oficial que ejecuta **tu propia copia** de Persona 4 Arena Ultimax (Nintendo Switch) de forma nativa en
-**Android** y **Linux/PC**. **No es un emulador**: en Android el código del juego se ejecuta directamente en la CPU
-AArch64 mediante un cargador ligero (`NX_NCE`); en Linux/PC se recompila estáticamente el dump de Switch (AArch64 → C++)
-con el runtime compartido **SwitchGamesRecomp**, que reimplementa los servicios de Switch, audio, entrada y **NVN
-sobre Vulkan**.
+**Linux/PC**. Este fork es **solo para Linux**. **No es un emulador**: el código AArch64 del juego se recompila
+estáticamente desde el dump de Switch a C++ para la CPU del host, y el runtime compartido **SwitchGamesRecomp**
+reimplementa los servicios de Switch, audio, entrada y **NVN sobre Vulkan**.
 
 > [!IMPORTANT]
-> **No se incluyen archivos del juego, ni aquí ni en el APK.** Este repositorio no contiene código, recursos, shaders,
-> claves ni firmware del juego. Necesitas tu propia copia volcada legalmente (versión 1.0.0, probada con la de EE. UU.
+> **No se incluyen archivos del juego.** Este repositorio no contiene código, recursos, shaders, claves ni firmware
+> del juego. Necesitas tu propia copia volcada legalmente (versión 1.0.0, probada con la de EE. UU.
 > `010075A016A3A000`) y tu `prod.keys` (y `title.keys`). No se explica aquí cómo volcarlos; no pidas juegos ni claves.
 
 > [!NOTE]
-> **Multijugador / online:** Android incluye juego local; el build de Linux/PC añade **netplay LAN** y un **modo
-> online experimental mediante un relay privado** con salas y lobby dentro del juego. Todo el netplay/online está
-> **en fase de prueba** y no usa servidores centralizados de matchmaking. Ver
-> [Multijugador: LAN y online con relay](#multijugador-lan-y-online-con-relay).
+> **Multijugador / online:** incluye juego local, **netplay LAN** y un **modo online experimental mediante un relay
+> privado** con salas y lobby dentro del juego. Todo el netplay/online está **en fase de prueba** y no usa servidores
+> centralizados de matchmaking. Ver [Multijugador: LAN y online con relay](#multijugador-lan-y-online-con-relay).
 
 Persona 4 Arena Ultimax es © ATLUS / © SEGA, desarrollado por Arc System Works. Proyecto fan no oficial, sin
 afiliación ni respaldo de ATLUS, SEGA, Arc System Works ni Nintendo.
@@ -310,25 +299,21 @@ afiliación ni respaldo de ATLUS, SEGA, Arc System Works ni Nintendo.
 ### Capturas
 
 Las capturas del launcher se generan con `NX_LAUNCHER_DUMP` y las del juego son frames reales volcados por el build
-Linux/PC (`NX_HEADLESS=1`, `NX_DUMP_FRAMES`); están en [`docs/media/p4au/`](docs/media/p4au/) y también en la
+Linux (`NX_HEADLESS=1`, `NX_DUMP_FRAMES`); están en [`docs/media/p4au/`](docs/media/p4au/) y también en la
 galería [`docs/media/p4au/index.html`](docs/media/p4au/index.html). Arriba se muestran el launcher (JUGAR offline,
 JUGAR online por relay, TECLADO, COMPILAR, INSTALAR, selector de archivos) y P4AU en ejecución (título, menú
 principal, selección de capítulo del Modo Historia y apertura).
 
 ### Estado
 
-- **Android (arm64):** funcionan menús, Arcade, Historia (con novela visual), Versus, sonido y películas. Probado en
-  moto g54 5G (Dimensity 7020, 8 GB) y Lenovo Tab M11 (Snapdragon 680 / Adreno 610). La lógica de P4AU cuenta frames,
-  así que los móviles que no llegan a 60 fps en combate usan salto de cuadros para mantener la velocidad normal.
 - **Linux/PC:** funciona a 60 fps, con launcher gráfico SDL3, instalación/compilación desde la interfaz, remapeo de
   teclado para dos jugadores, netplay LAN y el modo online con relay/lobby.
 - **Netplay / online / rollback:** experimental y en **fase de prueba**. Para reportar fallos usa
-  [Issues](../../issues) con sistema/móvil, lo que pasó y el log (**Exportar registros** en Android o
-  `private/p4au/nx.log` en PC).
+  [Issues](../../issues) con tu distribución de Linux/GPU, lo que pasó y el log `private/p4au/nx.log`.
 
 ### Cómo funciona el port
 
-**Linux/PC:** es una **recompilación estática** de tu dump:
+Es una **recompilación estática** de tu dump:
 
 1. `prepare_pc.sh` importa el `.nsp`/`.xci` con tus claves a `private/p4au/` (ignorado por git), extrae los shaders,
    recompila los módulos `main` y `sdk` de AArch64 a C++ (`recomp/`) y traduce los shaders Maxwell a SPIR-V con el
@@ -336,19 +321,8 @@ principal, selección de capítulo del Modo Historia y apertura).
 2. `build_pc.sh` compila ese C++ generado para el host (x86-64 en Linux) junto con el runtime y el código propio de
    P4AU (`games/p4au/`).
 3. El runtime reimplementa servicios de Switch, audio (incluido `hwopus` con libopus y el AudioRenderer del SDK 12),
-   entrada, películas H.264/AAC con FFmpeg y NVN sobre **Vulkan**.
+   entrada, películas (decodificación software H.264/AAC con **FFmpeg**) y NVN sobre **Vulkan**.
 4. Todo lo derivado del juego o de tus claves queda en `private/` (ignorado por git) y no se publica.
-
-**Android:** el APK no lleva código del juego: lo lee de tu archivo.
-
-- **Ejecución nativa (cargador):** lee `main` y `sdk` del ExeFS de tu juego, los mapea y enlaza como el cargador de
-  Switch y los ejecuta en la CPU AArch64 del móvil (`runtime/src/nce/`). Las llamadas al sistema se parchean a stubs;
-  las librerías de Switch van al runtime.
-- **Archivo leído en su sitio:** el NSP/XCI se abre con tus claves y se descifran los archivos sobre la marcha según
-  los pide el juego (`runtime/src/game_image.cpp`).
-- **Shaders:** se traducen una vez en el móvil a SPIR-V y se compilan en `libspirvharness.so`.
-- **Específico de P4AU (`games/p4au/`):** controles de juego de lucha, segundo jugador local, salto de cuadros,
-  cargador nativo y UI de Android. El APK usa el build nativo `NX_NCE`, que no contiene código del juego.
 
 **IA y fase de prueba:** el trabajo de **LAN/online netplay**, **relay privado**, **lobby dentro del juego**,
 **herramientas de rollback/snapshot** y el **launcher de Linux** se desarrolló a partir del juego local usando
@@ -447,8 +421,8 @@ Variables de entorno para uso manual/avanzado:
 Comportamiento y límites actuales:
 
 - **Desync:** si un hash de estado difiere en combate, ambos peers se congelan en el sitio con un punto parpadeante
-  arriba a la derecha y el log registra los dos hashes. El botón **NETPLAY** del menú F1 (Linux) aborta; si nadie
-  aborta, la sesión termina sola a los 30 s y el juego sigue solo.
+  arriba a la derecha y el log registra los dos hashes. El botón **NETPLAY** del menú F1 aborta; si nadie aborta, la
+  sesión termina sola a los 30 s y el juego sigue solo.
 - **Peer en silencio:** tras 5 s sin paquetes la sesión se mantiene hasta 30 s con los frames alineados; el cliente
   reintenta el join cada 5 s y puede reanudar donde se quedó. Un `Disconnect` explícito termina la sesión.
 - **Una sesión terminada no se reanuda:** para volver a jugar en red hay que reiniciar los dos juegos.
@@ -468,11 +442,58 @@ Más detalles técnicos: [docs/netplay-relay.md](docs/netplay-relay.md) y
 [docs/netplay-rollback.md](docs/netplay-rollback.md). Tests: `ctest -R netplay`, `ctest -R relay_list`, y modos
 `relay`, `desync` y `soak` de `netplay_test`.
 
-### Compilar y ejecutar en Linux/PC
+### Dependencias de Linux
 
-Requisitos: clang/clang++, CMake, Ninja, SDL3, cabeceras Vulkan (1.4.357) y el entorno inicial de
-`tools/setup_android_linux.sh --skip-sdk` (venv, importador, .NET 10 y checkout de Ryubing/Ryujinx en
-`private/third_party`). Después:
+Probado en Linux x86-64 con Vulkan 1.3. Paquetes del sistema necesarios:
+
+| Dependencia | Para qué sirve |
+| --- | --- |
+| `clang` / `clang++`, `cmake` (3.25+), `ninja`, `pkg-config`, `patch`, `git`, `curl`, `tar`, `xz` | Herramientas de compilación y preparación |
+| `SDL3` (desarrollo) | Ventana, entrada, audio y el launcher gráfico |
+| Cargador Vulkan + cabeceras 1.4.357 (el script descarga las exactas en `private/third_party/`) | Runtime NVN → Vulkan |
+| **FFmpeg (librerías de desarrollo)** (`libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`) | **Dependencia de vídeo obligatoria:** decodifica las películas MP4 H.264/AAC de P4AU en Linux (se recomienda FFmpeg 6+) |
+| Python 3 + `venv` (`capstone lz4 zstandard fonttools`) | Importador/recompilador y herramientas de shaders |
+| `.NET SDK 10` + código del traductor de shaders Ryubing/Ryujinx | Traducción Maxwell → SPIR-V (lo descarga `setup_linux.sh`) |
+| `libopus 1.5.2` | Decodificador de audio `hwopus` (lo descarga `setup_linux.sh`) |
+
+Instala los paquetes del sistema con el gestor de tu distribución:
+
+```bash
+# Debian / Ubuntu (si tu versión no tiene libsdl3-dev, compila SDL3 desde fuentes, ver docs/BUILD.md)
+sudo apt install build-essential clang cmake ninja-build pkg-config patch git curl tar xz-utils \
+    python3 python3-venv libsdl3-dev libvulkan1 libvulkan-dev \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev spirv-tools
+
+# Arch Linux / CachyOS / Manjaro
+sudo pacman -S --needed base-devel clang cmake ninja pkgconf patch git curl tar xz \
+    python sdl3 vulkan-icd-loader vulkan-headers ffmpeg spirv-tools
+
+# Fedora (para códecs completos de FFmpeg puede que necesites ffmpeg-devel de RPM Fusion en vez de ffmpeg-free-devel)
+sudo dnf install clang cmake ninja-build pkgconf-pkg-config patch git curl tar xz \
+    python3 SDL3-devel vulkan-loader vulkan-devel ffmpeg-free-devel spirv-tools
+```
+
+O deja que el script de preparación detecte tu gestor de paquetes e instale las dependencias:
+
+```bash
+bash tools/setup_linux.sh --system   # instala paquetes del sistema (pide sudo) + herramientas privadas
+```
+
+Sin `--system` solo prepara las herramientas de usuario en `private/` (venv de Python, Vulkan-Headers 1.4.357,
+libopus 1.5.2, .NET SDK 10.0.401 y el checkout de Ryubing) y comprueba que FFmpeg/SDL3 estén presentes:
+
+```bash
+bash tools/setup_linux.sh
+```
+
+**FFmpeg es obligatorio para compilar en Linux.** CMake lo localiza con `pkg-config` y se detiene con un mensaje claro
+si faltan las librerías de desarrollo; sin ellas no se pueden decodificar las películas. Comprueba con:
+
+```bash
+pkg-config --modversion libavcodec libavformat libavutil libswscale libswresample
+```
+
+### Compilar y ejecutar en Linux
 
 ```bash
 # Una vez: importa tu dump, recompila main/sdk y traduce shaders (~15.5 GB en private/p4au)
@@ -490,52 +511,14 @@ Si `private/p4au` ya está preparado, basta con `build_pc.sh` para recompilar. L
 `NX_OPT3=ON` y `NX_LTO=ON` son opcionales y no tocan el determinismo de coma flotante (`-ffp-contract=off` sigue
 activo).
 
-### Instalar en Android
-
-1. Copia tu `.nsp` (o `.xci`) de Persona 4 Arena Ultimax (versión 1.0.0, probada la de EE. UU.
-   `010075A016A3A000`) y tu `prod.keys` al móvil (por ejemplo a Descargas).
-2. Instala el APK desde [Releases](../../releases) (permite instalar apps desde el navegador o gestor de archivos).
-3. Ábrelo y permite el acceso a todos los archivos.
-4. **Archivo del juego (.nsp / .xci) → Elegir**: tu archivo. **Claves (prod.keys) → Elegir**: tu `prod.keys` (puedes
-   elegir `prod.keys` y `title.keys` juntos). Las claves quedan en el almacenamiento privado de la app.
-5. Pulsa **Preparar y Jugar**: la primera vez traduce los shaders en el teléfono (unos minutos, una sola vez). Después
-   el botón dice **Jugar**.
-
-No borres ni muevas el archivo del juego: cada vez se lee de ahí (~16 GB libres para el archivo, algo más para los
-shaders).
-
-### Opciones de Android
-
-- **Resolución:** 720p (recomendada) o 1080p.
-- **Pantalla completa:** "Sí (estirar)" llena pantallas altas sin barras laterales.
-- **Saltar cuadros si va lento:** dejar en **Automático**. Si el combate va atrasado, dibuja uno de cada dos frames
-  para mantener la velocidad normal; los móviles rápidos nunca saltan.
-- **Controles táctiles**, tamaño, opacidad y posición (editor de diseño). Los mandos Bluetooth también funcionan.
-- Drivers GPU personalizados (Turnip), importar/exportar guardado, exportar logs y atajo en pantalla de inicio con una
-  imagen propia.
-
-### Compilar el APK de Android
-
-Mismo toolchain que el [port de P5R](https://github.com/Brandon04Gonzalez/p5r-android#building-the-apk), más libopus
-1.5.2 en `private\third_party\opus-1.5.2`:
-
-```powershell
-curl.exe -L -o private\third_party\opus-1.5.2.tar.gz https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
-tar -xzf private\third_party\opus-1.5.2.tar.gz -C private\third_party
-games\p4au\tools\build_android.cmd -Nce   # -> private\p4au\apk_nce\p4au.apk; -Install instala por adb
-```
-
-En Linux/macOS usar `android/build_apk.sh` con Android SDK/NDK 28.2.
-
 ### Créditos y licencia
 
 - Runtime: [SwitchGamesRecomp / Super Mario Bros. Wonder Recomp](https://github.com/BelmanteGu/SuperMarioWonderRecomp)
   de BelmanteGu (Projeto Belmante), MIT.
 - Traducción de shaders: traductor de shaders de Ryujinx (Ryubing), MIT.
+- Decodificación de vídeo: [FFmpeg](https://ffmpeg.org/) (libavcodec, libavformat, libavutil, libswscale,
+  libswresample).
 - Decodificación Opus: [libopus](https://opus-codec.org/) (BSD-3-Clause).
-- Drivers GPU personalizados: [libadrenotools](https://github.com/bylaws/libadrenotools) (BSD-2-Clause).
-- La idea de ejecución nativa es la que los emuladores de Switch llaman NCE; esta implementación está escrita para
-  este runtime.
 - Como el proyecto original, este port se escribió con bastante asistencia de IA dirigida y probada por una persona; el
   netplay LAN/online, relay, lobby, herramientas de rollback y el launcher de Linux se hicieron con modelos de IA
   gratuitos y siguen en fase de prueba.
