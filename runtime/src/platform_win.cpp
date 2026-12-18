@@ -305,6 +305,13 @@ bool read_pad2(PadState& p) {
     return false;
 }
 
+// Netplay is Linux-only for now: stub the pad-override API so the shared netplay.cpp links.
+void netplay_set_raw_input(int, const PadState&) {}
+bool netplay_latest_raw_input(int, PadState&) { return false; }
+void netplay_set_pads(const PadState&, const PadState&) {}
+void netplay_clear_pads() {}
+bool netplay_pads(PadState&, PadState&) { return false; }
+
 // ---- audio: XAudio2 -------------------------------------------------------------------------------------------
 
 namespace {

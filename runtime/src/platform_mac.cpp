@@ -355,6 +355,13 @@ void read_pad(PadState& p) {
     input_script(p);
 }
 
+// Netplay is Linux-only for now: stub the pad-override API so the shared netplay.cpp links.
+void netplay_set_raw_input(int, const PadState&) {}
+bool netplay_latest_raw_input(int, PadState&) { return false; }
+void netplay_set_pads(const PadState&, const PadState&) {}
+void netplay_clear_pads() {}
+bool netplay_pads(PadState&, PadState&) { return false; }
+
 // ---- audio: SDL3 stream, s16 stereo 48 kHz, fed from the queue of submitted buffers ----------------------------
 
 namespace {

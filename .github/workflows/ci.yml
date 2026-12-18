@@ -1,0 +1,34 @@
+name: CI
+
+# The repository holds no game code (private/ is gitignored: the recompiled modules, shaders and the dump are
+# derived from the player's own copy and never committed). CMake therefore builds the standalone unit tests only
+# and returns before the game target: no Vulkan, SDL3 or FFmpeg needed here. This is the fast regression gate for
+# the runtime pieces that are testable without the game — the netplay session (P2P and through the relay), the wire
+# protocol, the relay's room listing, the keymap and the NVN helpers.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-tests:
+    name: Unit tests (Linux, clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DNX_GAME=p4au
+          -DNX_TESTS=ON
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

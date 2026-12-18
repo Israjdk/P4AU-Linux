@@ -600,18 +600,37 @@ void WindowSetPresentInterval(CPU& c) {
 // it the game runs as fast as it can once it is faster than 60 fps. A late frame is not snapped to the next vsync
 // (an 18 ms frame stays 18 ms, not 33). NX_NO_FRAME_LIMIT=1: unpaced.
 // Returns how late this present came against the schedule (0: on time, after any sleep).
+//
+// NOTE: pace_present() is called BEFORE netplay::on_frame(). When on_frame() blocks waiting for remote
+// input (lockstep), time passes but this function's `next` isn't updated. After the block, `next` is stale
+// (in the past). We must NOT reset to `now` and present immediately — that causes fast-forward catch-up
+// and makes the game feel accelerated. Instead, sleep one full frame period and present normally.
+// Also: if interval <= 0 (menus without vsync) keep `next` alive so pacing resumes correctly.
 uint64_t pace_present(int interval) {
     static const bool off = std::getenv("NX_NO_FRAME_LIMIT") != nullptr;
     static uint64_t next = 0;
-    if (off || interval <= 0) return 0;
+    if (off || interval <= 0) {
+        if (next == 0) next = plat::monotonic_ns();
+        return 0;
+    }
     uint64_t now = plat::monotonic_ns();
     const uint64_t late = next && now > next ? now - next : 0;
     if (next > now) plat::sleep_ns(next - now), now = plat::monotonic_ns();
+
+    uint64_t period = uint64_t(interval) * display_period_ns();
+
+    // If on_frame() blocked (lockstep wait for remote input), `next` is stale by more than one frame.
+    // Sleep one period instead of catching up, so the game doesn't accelerate.
+    // Normal jitter (now slightly > next) is handled by the sleep above and does not trigger this.
+    if (next && now > next + period) {
+        plat::sleep_ns(period);
+        now = plat::monotonic_ns();
+    }
+
     static uint64_t presents = 0, at2 = 0;  // how often the game asks for 30 fps (interval 2), per 600 presents
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = uint64_t(interval) * display_period_ns();
     next = (next > now || now - next < period ? next : now) + period;
     return late;
 }
@@ -666,9 +685,16 @@ void QueuePresentTexture(CPU& c) {
     if (frameskip_mode() && n % 600 == 0)
         log("nvn: frameskip: %llu of the last 600 frames not drawn", (unsigned long long)g_frames_skipped),
             g_frames_skipped = 0;
+    // Netplay lockstep: decide whether to advance this frame BEFORE incrementing g_frame.
+    // If on_frame() returns false, we hold this frame (repeat it) so both peers stay in sync.
+    if (!netplay::on_frame()) {
+        // Holding: don't advance g_frame, don't run det::on_present() for a new frame.
+        // The game will re-present this same frame with the same inputs.
+        tl("present<hold", n);
+        return;
+    }
     g_frame++;
     det::on_present();
-    netplay::on_frame();  // netplay: the input exchange and the stall before the next frame
 }
 
 // (NVNwindow*, int x, int y, int width, int height): the part of the window textures shown. In handheld mode

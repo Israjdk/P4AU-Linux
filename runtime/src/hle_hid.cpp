@@ -153,6 +153,8 @@ void feed_lane_as_remote(int player, uint64_t f) {
 }
 
 PadState read(int player) {
+    // Pads are laid out by platform_linux.cpp (pad 0 = P1, pad 1 = P2). Netplay decides which
+    // player's input each pad carries; hid must not remap them on top of that.
     PadState p;
     feed_lane_as_remote(player, g_frame);
     if (!remote_input(player, g_frame, p)) p = hid::read_local(player);

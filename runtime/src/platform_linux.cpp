@@ -46,6 +46,7 @@
 #include "platform.h"
 #include "debug_menu.h"
 #include "keymap.h"
+#include "netplay/lobby.h"
 #include "netplay/netplay.h"
 
 namespace nx {
@@ -87,9 +88,17 @@ SDL_Window* g_window = nullptr;
 std::atomic<bool> g_minimized{false};
 std::atomic<uint32_t> g_pixel_w{0}, g_pixel_h{0};
 
-std::mutex g_pad_lock;
-PadState g_pad;
-PadState g_pad2;
+// Raw hardware snapshot, updated by the main thread's sampling loop only (no netplay mapping).
+// Player 0 = keyboard 1 + gamepad 1; player 1 = gamepad 2. Netplay decides which player's input
+// each pad carries and overrides via netplay_set_pads().
+std::mutex g_raw_lock;
+PadState g_raw_pad[2] = {};
+
+// Netplay pad override: pad 0 = host input (P1 in both sims), pad 1 = client input (P2 in both).
+// Set from the game thread in on_frame(); read_pad()/read_pad2() use it while active.
+std::mutex g_netplay_lock;
+PadState g_netplay_pads[2] = {};
+bool g_netplay_override = false;
 
 }  // namespace
 
@@ -358,10 +367,9 @@ static void sample_input() {
         p2.ry = axis(SDL_GAMEPAD_AXIS_RIGHTY, true);
     }
 
-    // Keyboard player 1: keymap.txt
-    // Skip if we're a LAN client (pad 0 is driven by host's remote inputs)
-    bool skip_p1_keyboard = nx::netplay::active() && nx::netplay::is_client();
-    if (!skip_p1_keyboard && g_window && !nx::dbg::menu_visible()) {
+    // ---- Local keyboard: keymap.txt (keyboard 1), same keys for host and client ----
+    // Both players play with keyboard 1 in their own instance.
+    if (g_window && !nx::dbg::menu_visible()) {
         const bool* k = SDL_GetKeyboardState(nullptr);
         for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
             if (!k[sc]) continue;
@@ -372,63 +380,74 @@ static void sample_input() {
         }
     }
 
-    // Keyboard player 2: keymap2.txt
-    if (g_window && !nx::dbg::menu_visible()) {
-        const bool* k = SDL_GetKeyboardState(nullptr);
-        for (uint32_t sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
-            if (!k[sc]) continue;
-            nx::KeyBind b = nx::keymap2_bind_for(sc);
-            p2.buttons |= b.bit;
-            if (b.axis == 1) p2.lx = b.value;
-            else if (b.axis == 2) p2.ly = b.value;
-        }
-    }
-
-    // Register local inputs for netplay sending (called before mixing below)
-    uint64_t cur_frame = nx::g_frame.load();
-    nx::netplay::feed_local_input(cur_frame, p2.buttons, p2.lx, p2.ly, p2.rx, p2.ry);
-    if (!skip_p1_keyboard) {
-        nx::netplay::feed_local_input(cur_frame, p1.buttons, p1.lx, p1.ly, p1.rx, p1.ry);
-    }
-
-    // Netplay input mixing: host controls pad 0 locally, client controls pad 1 locally.
-    // The other pad comes from remote input (received by network thread).
-    // Apply input delay: remote input for frame (cur_frame - delay) is what we should use now.
-    if (nx::netplay::active()) {
-        int delay = nx::netplay::input_delay();
-        uint64_t remote_frame = cur_frame > (uint64_t)delay ? cur_frame - (uint64_t)delay : 0;
-        nx::plat::PadState remote{};
-        if (nx::netplay::get_remote_input(remote_frame, remote)) {
-            if (nx::netplay::is_host()) {
-                // Host: pad 1 (player 2) comes from remote client
-                p2 = remote;
-            } else {
-                // Client: pad 0 (player 1 / menu) comes from remote host
-                p1 = remote;
-            }
-        }
-    }
-
+    // Publish the raw hardware snapshot: keyboard 1 + gamepad 1 for player 0, gamepad 2 for player 1.
+    // Netplay (from the game thread, in on_frame()) decides which player's input each pad carries.
+    // sample_input() only snapshots the hardware; no frame delay and no netplay mapping here.
     {
-        std::lock_guard lk(g_pad_lock);
-        g_pad = p1;
-        g_pad2 = p2;
+        std::lock_guard lk(g_raw_lock);
+        g_raw_pad[0] = p1;
+        g_raw_pad[1] = p2;
     }
 }
 
 void read_pad(PadState& p) {
-    {
-        std::lock_guard lk(g_pad_lock);
-        p = g_pad;
+    PadState pad0, pad1;
+    if (netplay_pads(pad0, pad1)) {
+        p = pad0;
+    } else {
+        std::lock_guard lk(g_raw_lock);
+        p = g_raw_pad[0];
     }
     input_script(p);
 }
 
 bool read_pad2(PadState& p) {
-    std::lock_guard lk(g_pad_lock);
-    p = g_pad2;
+    PadState pad0, pad1;
+    if (netplay_pads(pad0, pad1)) {
+        p = pad1;
+    } else {
+        std::lock_guard lk(g_raw_lock);
+        p = g_raw_pad[1];
+    }
     input_script(p, 1);  // NX_INPUT_SCRIPT_P2
-    return (g_pad2.buttons || g_pad2.lx || g_pad2.ly || g_pad2.rx || g_pad2.ry);
+    return (p.buttons || p.lx || p.ly || p.rx || p.ry);
+}
+
+// ---- netplay input API -----------------------------------------------------------
+// Main thread snapshot (sample_input writes here); game thread capture (on_frame reads here).
+void netplay_set_raw_input(int player, const PadState& p) {
+    if (player < 0 || player >= 2) return;
+    std::lock_guard lk(g_raw_lock);
+    g_raw_pad[player] = p;
+}
+
+bool netplay_latest_raw_input(int player, PadState& out) {
+    if (player < 0 || player >= 2) return false;
+    std::lock_guard lk(g_raw_lock);
+    out = g_raw_pad[player];
+    return true;
+}
+
+// Game thread sets the pad pair netplay wants applied (pad 0 = host input, pad 1 = client input,
+// identical on both peers). read_pad()/read_pad2() use it while the override is active.
+void netplay_set_pads(const PadState& pad0, const PadState& pad1) {
+    std::lock_guard lk(g_netplay_lock);
+    g_netplay_pads[0] = pad0;
+    g_netplay_pads[1] = pad1;
+    g_netplay_override = true;
+}
+
+void netplay_clear_pads() {
+    std::lock_guard lk(g_netplay_lock);
+    g_netplay_override = false;
+}
+
+bool netplay_pads(PadState& pad0, PadState& pad1) {
+    std::lock_guard lk(g_netplay_lock);
+    if (!g_netplay_override) return false;
+    pad0 = g_netplay_pads[0];
+    pad1 = g_netplay_pads[1];
+    return true;
 }
 
 // ---- audio: SDL3 stream, s16 stereo 48 kHz, fed from the queue of submitted buffers ----------------------------
@@ -625,6 +644,11 @@ int main() {
     nx::log("keymap2: %s (%zu bindings, %s)", keymap2_path.c_str(), nx::keymap2_entries().size(),
             keymap2_loaded ? "keymap2.txt" : "defaults");
 
+    // Pre-boot netplay lobby (NX_NET_LOBBY=1): an in-game room browser on this (main) thread, before the game
+    // thread starts. It blocks until the player picks a room or quits, and configures the session through the
+    // NX_NET_* environment variables that netplay::start() (in the game thread) then reads. Quitting exits.
+    if (nx::netplay::lobby_requested() && !nx::netplay::run()) nx::plat::exit_process(0);
+
     // The game on its own thread, with a big stack (recompiled calls nest deeply); the main thread keeps the event
     // loop.
     nx::plat::start_thread([](void*) { game_thread(); nx::plat::exit_process(0); }, nullptr, 64ull << 20);
@@ -640,11 +664,17 @@ int main() {
                 exit_process(0);
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_HIDDEN:
-                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) g_minimized = true;
+                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) {
+                    g_minimized = true;
+                    audio_pause(true);
+                }
                 break;
             case SDL_EVENT_WINDOW_RESTORED:
             case SDL_EVENT_WINDOW_SHOWN:
-                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) g_minimized = false;
+                if (g_window && e.window.windowID == SDL_GetWindowID(g_window)) {
+                    g_minimized = false;
+                    audio_pause(false);
+                }
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 g_pixel_w = uint32_t(e.window.data1), g_pixel_h = uint32_t(e.window.data2);

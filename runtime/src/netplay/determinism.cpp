@@ -137,6 +137,20 @@ uint64_t system_tick(uint64_t host_tick) {
     constexpr uint64_t kPerFrame = 19'200'000 / 60;
     static const uint64_t base = 19'200'000ull * 10 + (session_seed() % 1000) * 19'200;
     g_virtual = std::max(g_virtual + 1, base + g_frame.load() * kPerFrame);
+    
+    // Diagnostic: check virtual clock vs real time (every 600 frames)
+    static const bool debug_timing = std::getenv("NX_DEBUG_TIMING") != nullptr;
+    if (debug_timing && g_frame.load() % 600 == 0 && g_reads > 0) {
+        uint64_t expected_virtual = base + g_frame.load() * kPerFrame;
+        uint64_t diff = (g_virtual > expected_virtual) ? g_virtual - expected_virtual : expected_virtual - g_virtual;
+        if (diff > kPerFrame) {
+            log("det: timing drift: virtual=%llu expected=%llu diff=%llu frames=%llu reads=%llu",
+                (unsigned long long)g_virtual, (unsigned long long)expected_virtual,
+                (unsigned long long)diff, (unsigned long long)g_frame.load(),
+                (unsigned long long)g_reads);
+        }
+    }
+    
     if (++g_reads == 100'000)
         log("det: the main thread read the clock 100000 times in frame %llu (polling it?)",
             (unsigned long long)g_frame.load());
