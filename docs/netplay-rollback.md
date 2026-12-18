@@ -1,7 +1,10 @@
 # Netcode rollback para P4AU — diseño y plan
 
-> Estado: propuesta. Nada de esto está implementado todavía; `netplay.cpp` es lockstep con delay de input.
-> Este documento describes *cómo* se armaría rollback sobre la arquitectura actual, qué hay ya, y qué falta.
+> Estado: **fase 1** (framework de rollback, `rollback.h` + `tests/rollback_test.cpp`) y **fase 2** (primitivas
+> de snapshot real, `netplay/snapshot.{h,cpp}` + hooks `NX_SNAP_SAVE`/`NX_SNAP_LOAD`, ver §8) implementadas.
+> `netplay.cpp` sigue siendo lockstep con delay de input: el rollback *vivo* depende de la fase 3 (rebobinar la
+> ejecución del hilo principal). Este documento describes *cómo* se armaría rollback sobre la arquitectura
+> actual, qué hay ya, y qué falta.
 
 ## 1. Qué hay hoy (el punto de partida)
 
@@ -84,3 +87,64 @@ La Fase 1 y el relay privado de pruebas encajan bien. **El relay ya existe** (`t
 `netplay.cpp` vía `NX_NET_RELAY`): empareja host y cliente por sala y les reenvía los paquetes con latencia/jitter
 configurables, así la predicción y el rollback se exercitan en una sola máquina o a través de un servidor propio, sin
 necesitar dos máquinas físicas ni dos dumps del juego configurados. Details: [netplay-relay.md](netplay-relay.md).
+
+## 8. Fase 2 (implementada, 2026-12-18): snapshot real de memoria
+
+`runtime/src/netplay/snapshot.{h,cpp}` — `snapshot_query/save/load` (+ helpers de fichero) capturan y restauran
+todo lo que una re-simulación determinista necesita:
+
+1. **Memoria del invitado**: todos los bloques vm que no son huecos inaccesibles (imágenes de módulos, heaps,
+   pilas, TLS), vía el nuevo `vm_foreach` en `memory.cpp`. Los punteros del invitado son punteros del anfitrión:
+   cada bloque se lee y se escribe directamente.
+2. **Contadores deterministas** que viven fuera de la memoria del invitado: el reloj virtual del hilo principal
+   (`g_virtual`), su número de lecturas del frame (`g_reads`) y el flujo `GenerateRandomBytes` (splitmix64, cuyo
+   estado pasó a ámbito de namespace para que el snapshot lo capture). También `nx::g_frame`.
+3. **Formato del blob**: cabecera (magic `P4SN`, versión, frame, contadores, tamaños) + tabla de rangos
+   (addr/size) + bytes de cada bloque. Al restaurar, primero se valida que cada rango sigue existiendo con el
+   mismo tamaño (el layout es determinista); si no, se rechaza el snapshot en vez de escribir en un hueco.
+
+### Verificación: el protocolo de las dos ejecuciones
+
+`NX_SNAP_SAVE=<fichero>@<frame>,...` y `NX_SNAP_LOAD=<fichero>@<frame>,...` (en `det::on_present`, hilo del
+juego, con los loaders idle): **load antes** de registrar el hash del frame y **save después** — el hash
+registrado pertenece al estado que se guarda.
+
+```bash
+# Ejecución A (referencia): guarda el snapshot en el frame 4000
+NX_DETERMINISTIC=1 NX_DET_HASH_EVERY=60 NX_SNAP_SAVE=snap.bin@4000 <ruta de inputs> ...   # run_pc.sh
+
+# Ejecución B: diverge de A SOLO antes del frame 4000 (otra entrada) y carga el snapshot de A ahí
+NX_DETERMINISTIC=1 NX_DET_HASH_EVERY=60 NX_SNAP_LOAD=snap.bin@4000 <ruta distinta antes, igual después> ...
+```
+
+A partir del frame 4000 las dos ejecuciones deben producir las mismas líneas `det: frame F state H` (comparar
+los `nx.log`, o `run_pc.ps1 -CompareTo`). Si al snapshot le faltara algo que afecta al futuro (los contadores,
+bloques del heap, los MT del juego), los hashes de B divergen. Esto prueba **integridad**, que es lo que la fase
+2 promete; la re-simulación en su sitio es la fase 3.
+
+### Límites conocidos (siendo honestos)
+
+- El blob pesa lo que pesa la memoria del invitado commiteada (cientos de MB a GBs en P4AU): es una herramienta
+  de corrección, no un mecanismo por frame. Hacerlo barato para cada frame es el *dirty page tracking* de la
+  fase 4: soft-dirty de Linux (`clear_refs` + pagemap) copiaría solo las páginas escritas desde el último
+  snapshot.
+- Restaurar bajo un hilo en marcha **no** rebobina su ejecución (fase 3): la pila activa se sobreescribe con
+  bytes idénticos (mismo código, mismas direcciones de retorno), pero recursiones profundas distintas entre
+  ejecuciones podrían corromper — la entrada divergente debe ser pequeña.
+- Layout del heap: si B allocó o liberó distinto antes de F, bloques de A pueden no existir en el mapa de B — la
+  validación de rangos rechaza esos snapshots de forma visible, no en silencio.
+
+### Fase 3 (el núcleo duro, diseño propuesto)
+
+En el build recompilado de PC, la "CPU" del invitado son registros del anfitrión en la frontera HLE:
+`nvnQueuePresentTexture` recibe `CPU& c` (los registros del hilo principal) y la pila del invitado ya está en el
+snapshot. El plan: **aparcar** el hilo principal en el runtime durante el present (guardando su contexto), y al
+rebobinar: restaurar memoria + contadores, devolver el contexto guardado al hilo —que reanuda desde el PC
+grabado— y re-simular N frames con la entrada corregida (render solo del último frame; el present pass ya puede
+saltar draws). Con NCE (Android) el hilo es código ARM64 real: la misma idea exige contexto por señal/trampolín,
+por lo que la fase 3 se dirige primero al build recompilado.
+
+### Fase 4
+
+Coste por frame (deltas soft-dirty, anillo de snapshots por frame, saltar el render durante la re-simulación,
+métricas de rebobinados/s) — solo después de probar la fase 3, como dice §6.

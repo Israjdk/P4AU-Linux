@@ -2,6 +2,8 @@
 // for svcQueryMemory.
 #include <map>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include <nx/runtime.h>
 
@@ -99,6 +101,16 @@ void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
         if (b.addr + b.size > end) g_vm[end] = {end, b.addr + b.size - end, b.state, b.perm};
     }
     if (state != kMemFree) g_vm[addr] = {addr, size, state, perm};
+}
+
+void vm_foreach(void (*fn)(uint64_t addr, uint64_t size, uint32_t state, void* ud), void* ud) {
+    std::vector<std::pair<uint64_t, VmInfo>> blocks;
+    {
+        std::lock_guard lk(g_vm_lock);
+        blocks.reserve(g_vm.size());
+        for (const auto& [start, v] : g_vm) blocks.push_back({start, v});
+    }
+    for (const auto& [start, v] : blocks) fn(v.addr, v.size, v.state, ud);
 }
 
 VmInfo vm_query(uint64_t addr) {

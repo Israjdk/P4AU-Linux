@@ -80,6 +80,9 @@ struct VmInfo {
     uint32_t state, perm;
 };
 VmInfo vm_query(uint64_t addr);
+// Every reserved block, in address order (netplay/snapshot.cpp walks them). The map is copied under the lock and
+// the callback runs without it, so it may call vm_query/vm_set; it gets (addr, size, state, ud).
+void vm_foreach(void (*fn)(uint64_t addr, uint64_t size, uint32_t state, void* ud), void* ud);
 
 // ---- modules --------------------------------------------------------------------------------------------------
 

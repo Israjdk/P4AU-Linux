@@ -18,6 +18,7 @@
 
 #include "kernel.h"
 #include "platform.h"
+#include "snapshot.h"
 
 namespace nx::det {
 
@@ -243,6 +244,29 @@ void wait_loaders() {
     }
 }
 
+// The RNG stream's state lives at namespace scope (not a function-local static) so snapshots can capture and
+// restore it (phase 2 of the rollback plan): it is deterministic-mode state, like the virtual clock.
+std::mutex g_rng_m;
+uint64_t g_rng_state = 0;
+bool g_rng_seeded = false;
+
+// "file@frame,file@frame" -> pairs (NX_SNAP_SAVE / NX_SNAP_LOAD, phase 2 of the rollback plan).
+std::vector<std::pair<std::string, uint64_t>> parse_snap_list(const char* env_name) {
+    std::vector<std::pair<std::string, uint64_t>> v;
+    const char* e = std::getenv(env_name);
+    if (!e) return v;
+    for (const char* p = e; *p;) {
+        const char* at = std::strchr(p, '@');
+        if (!at) break;
+        char* end = nullptr;
+        const uint64_t f = std::strtoull(at + 1, &end, 10);
+        if (end == at + 1) break;
+        v.emplace_back(std::string(p, at), f);
+        p = (*end == ',') ? end + 1 : end;
+    }
+    return v;
+}
+
 }  // namespace
 
 void on_present() {
@@ -278,6 +302,14 @@ void on_present() {
                 }
             }
     }
+    // NX_SNAP_LOAD=<file>@<frame>,...: phase 2 verification aid — read the full snapshot (guest memory +
+    // deterministic counters) at that frame. The load happens BEFORE the state hash is logged, so a run that
+    // loads a snapshot taken by another run must produce the same hashes from this frame on (the two-run
+    // protocol in docs/netplay-rollback.md).
+    static const std::vector<std::pair<std::string, uint64_t>> snap_loads = parse_snap_list("NX_SNAP_LOAD");
+    for (const auto& [path, frame] : snap_loads)
+        if (frame == g_frame.load() && netplay::snapshot_load_file(path))
+            log("det: frame %llu: snapshot loaded from %s", (unsigned long long)g_frame.load(), path.c_str());
     static const uint64_t hash_every = [] {
         const char* e = std::getenv("NX_DET_HASH_EVERY");
         return e ? std::strtoull(e, nullptr, 10) : 0ull;
@@ -301,12 +333,34 @@ void on_present() {
             log("det: frame %llu words %d:%s", (unsigned long long)g_frame.load(), n, s.c_str());
         }
     }
+    // NX_SNAP_SAVE=<file>@<frame>,...: write the full snapshot at those frames — after the hash log, so the
+    // logged hash belongs to the state being saved.
+    static const std::vector<std::pair<std::string, uint64_t>> snap_saves = parse_snap_list("NX_SNAP_SAVE");
+    for (const auto& [path, frame] : snap_saves)
+        if (frame == g_frame.load() && netplay::snapshot_save_file(path))
+            log("det: frame %llu: snapshot saved to %s", (unsigned long long)g_frame.load(), path.c_str());
+}
+
+void capture_counters(uint64_t& virtual_clock, uint64_t& reads, uint64_t& rng_state) {
+    virtual_clock = g_virtual;
+    reads = g_reads;
+    std::lock_guard lk(g_rng_m);
+    rng_state = g_rng_state;
+}
+
+void restore_counters(uint64_t virtual_clock, uint64_t reads, uint64_t rng_state) {
+    g_virtual = virtual_clock;
+    g_reads = reads;
+    std::lock_guard lk(g_rng_m);
+    g_rng_state = rng_state;
+    g_rng_seeded = true;
 }
 
 namespace {
 
 // nn::os::GenerateRandomBytes(void*, size_t): the sdk's own generator, seeded once from svcGetInfo(RandomEntropy)
 // (a constant here, svc_process.cpp). Hooked to see who asks; in deterministic mode a stream seeded per session.
+// Its state is g_rng_state (namespace scope above), so snapshots capture it.
 void GenerateRandomBytes(CPU& c) {
     if (tracing()) note("os::GenerateRandomBytes", c);
     static const uint64_t real = find_symbol("_ZN2nn2os19GenerateRandomBytesEPvm");
@@ -314,13 +368,15 @@ void GenerateRandomBytes(CPU& c) {
         call(c, real);
         return;
     }
-    static std::mutex m;
-    static uint64_t state = session_seed();
-    std::lock_guard lk(m);
+    std::lock_guard lk(g_rng_m);
+    if (!g_rng_seeded) {
+        g_rng_state = session_seed();
+        g_rng_seeded = true;
+    }
     auto* out = reinterpret_cast<uint8_t*>(c.x[0]);
     for (uint64_t k = 0; k < c.x[1]; k++) {
-        if (k % 8 == 0) state += 0x9E3779B97F4A7C15ull;
-        uint64_t z = state;  // splitmix64
+        if (k % 8 == 0) g_rng_state += 0x9E3779B97F4A7C15ull;
+        uint64_t z = g_rng_state;  // splitmix64
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
         out[k] = uint8_t((z ^ (z >> 31)) >> (8 * (k % 8)));

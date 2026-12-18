@@ -53,6 +53,11 @@ bool thread_idle(uint64_t id);
 // After each present, once g_frame has its new value (nvnQueuePresentTexture, on the game thread).
 void on_present();
 
+// ---- snapshot (phase 2 of the rollback plan): the deterministic mode's own counters, which live outside
+// guest memory. netplay/snapshot.cpp folds them into every snapshot. Game thread only (the present).
+void capture_counters(uint64_t& virtual_clock, uint64_t& reads, uint64_t& rng_state);
+void restore_counters(uint64_t virtual_clock, uint64_t reads, uint64_t rng_state);
+
 }  // namespace nx::det
 
 namespace nx::netplay {

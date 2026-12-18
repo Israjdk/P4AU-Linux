@@ -198,6 +198,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/netplay/determinism.cpp
     runtime/src/netplay/netplay.cpp
     runtime/src/netplay/lobby.cpp
+    runtime/src/netplay/snapshot.cpp
     runtime/src/hle_net.cpp
     runtime/src/hle_audio.cpp
     runtime/src/hle_pl.cpp
