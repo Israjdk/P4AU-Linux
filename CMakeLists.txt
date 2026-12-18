@@ -125,6 +125,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/svc_misc.cpp
     runtime/src/svc_time.cpp
     runtime/src/svc_process.cpp
+    runtime/src/svc_bsd.cpp
     runtime/src/hle_fs.cpp
     runtime/src/svc_account.cpp
     runtime/src/users.cpp

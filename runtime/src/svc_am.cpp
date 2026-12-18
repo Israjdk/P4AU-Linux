@@ -119,6 +119,35 @@ std::string hex_dump(const std::vector<uint8_t>& d, size_t max = 0x40) {
     return out;
 }
 
+// Diagnostic: the error applet (id 0xe) is launched with a pointer to the game's own error text/code in its input
+// storage. The guest's address space is the host's (memory.cpp reserves host ranges for the guest), so a mapped guest
+// pointer can be read directly after vm_query says it is not a free gap. Scan an input blob for 8-byte values that
+// look like such pointers and dump what they reference, so the real error the game is showing becomes visible.
+void dump_referenced_guest_memory(const std::vector<uint8_t>& blob, const char* tag) {
+    for (size_t off = 0; off + 8 <= blob.size(); off += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, blob.data() + off, 8);
+        if (v < 0x10000) continue;  // not a pointer
+        VmInfo vi = vm_query(v);
+        // Only states with real host memory behind them: the kMemInaccessible gaps are bookkeeping only (memory.cpp
+        // never reserves them on the host), and reading one segfaults the host. That is exactly what happened once:
+        // the error applet's storage held 0x2000000001, a pointer into such a gap, and this diagnostic crashed the
+        // process instead of reporting the error.
+        if (vi.state == kMemFree || vi.state == kMemInaccessible) continue;
+        if (v + 0x40 > vi.addr + vi.size) continue;  // would read past the mapped block
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(v);
+        char hex[0x40 * 2 + 1];
+        int o = 0;
+        char ascii[0x40 + 1];
+        for (size_t i = 0; i < 0x40; i++) {
+            o += std::snprintf(hex + o, sizeof hex - o, "%02x", p[i]);
+            ascii[i] = (p[i] >= 0x20 && p[i] < 0x7F) ? char(p[i]) : '.';
+        }
+        ascii[0x40] = 0;
+        log("am: %s storage[%zu] -> ptr %llx: %s |%s|", tag, off / 8, (unsigned long long)v, hex, ascii);
+    }
+}
+
 // ILibraryAppletAccessor of one library applet. Only the account applets (playerSelect, id 0x10) are emulated, with no
 // UI: a "create user" request makes a new local user, a "select user" request answers with the last opened one.
 // Switchbrew: Applet Manager services (ILibraryAppletAccessor) and the playerSelect applet (PselUiMode).
@@ -143,8 +172,10 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
         };
         s.cmds[1] = [st](IpcCtx& c) { c.push<uint8_t>(st->started); return 0u; };  // IsCompleted
         s.cmds[10] = [st](IpcCtx&) {                                                // Start
-            for (size_t i = 0; i < st->in.size(); i++)
+            for (size_t i = 0; i < st->in.size(); i++) {
                 log("am: applet 0x%x input storage #%zu (%zu bytes): %s", st->id, i, st->in[i].size(), hex_dump(st->in[i]).c_str());
+                if (st->id == 0xe) dump_referenced_guest_memory(st->in[i], "error-applet");  // follow the error text/code pointers
+            }
             st->started = true;
             std::vector<uint8_t> out;
             if (st->id == 0x10 && !st->in.empty()) {  // playerSelect: the last input is PselUiSettings (u32 UiMode first)

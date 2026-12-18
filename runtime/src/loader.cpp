@@ -363,6 +363,14 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
                 if (s.type == 2 || s.type == 0) target = hle_address(s.name);
                 missing++;
             }
+            // Diagnostic: log the game's network-SDK imports (nifm/socket/nsd/err) and how each resolved. A function we
+            // have NOT HLE'd resolves to the real SDK code, which talks to sysmodules over IPC and can fail silently --
+            // this makes those calls visible instead. (err::ShowError is in the list because its real-SDK path launches
+            // the error applet and crashes the process; note the game imports the ErrorResultVariant overload, not the
+            // Result one.)
+            if (s.imported && (strstr(s.name, "4nifm") || strstr(s.name, "6socket") || strstr(s.name, "3nsd") ||
+                               strstr(s.name, "3err")))
+                log("net import: %s -> %s", s.name, hle_lookup(s.name) ? "HLE" : (target ? "sdk" : "UNRESOLVED"));
             *slot = target + uint64_t(r.addend);
         }
     }
