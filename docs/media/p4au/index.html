@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>P4AU — Capturas reales del launcher y del juego</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 28px; background: #121218; color: #e9e9f2; font-family: system-ui, sans-serif; }
+  h1 { color: #ffd24a; margin: 0 0 4px; }
+  h2 { margin: 34px 0 10px; border-bottom: 1px solid #3c3c52; padding-bottom: 6px; }
+  p { color: #b6b6c8; line-height: 1.5; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 18px; }
+  figure { margin: 0; background: #1c1c26; border: 1px solid #3c3c52; border-radius: 10px; padding: 10px; }
+  figure img { width: 100%; display: block; border-radius: 6px; background: #0c0c10; }
+  figcaption { margin-top: 8px; color: #b6b6c8; font-size: 14px; }
+  .wide { grid-column: 1 / -1; }
+  code { color: #ffd24a; }
+</style>
+</head>
+<body>
+  <h1>P4AU — Persona 4 Arena Ultimax (port Linux/PC)</h1>
+  <p>Capturas reales de este repositorio: launcher SDL3 (generadas con <code>NX_LAUNCHER_DUMP</code>) y frames volcados por el propio juego.</p>
+
+  <h2>Launcher (Linux/PC)</h2>
+  <div class="grid">
+    <figure>
+      <img src="launcher_tab0.png" alt="Pestaña JUGAR sin red">
+      <figcaption><b>JUGAR (sin red):</b> modo offline, usuario y botón JUGAR.</figcaption>
+    </figure>
+    <figure>
+      <img src="launcher_tab0_relay.png" alt="Pestaña JUGAR online por relay">
+      <figcaption><b>JUGAR (online):</b> solo se pide la dirección del relay; la sala y el rol HOST/CLIENT se eligen dentro del juego.</figcaption>
+    </figure>
+    <figure>
+      <img src="launcher_tab1.png" alt="Pestaña TECLADO">
+      <figcaption><b>TECLADO:</b> remapeo independiente para Jugador 1 y Jugador 2.</figcaption>
+    </figure>
+    <figure>
+      <img src="launcher_tab2.png" alt="Pestaña COMPILAR">
+      <figcaption><b>COMPILAR:</b> relanza <code>build_pc.sh</code> y muestra la salida en vivo.</figcaption>
+    </figure>
+    <figure>
+      <img src="launcher_tab3.png" alt="Pestaña INSTALAR">
+      <figcaption><b>INSTALAR:</b> elige tu ROM (.nsp/.xci) y las keys, e importa + recompila + traduce shaders.</figcaption>
+    </figure>
+    <figure>
+      <img src="launcher_filebrowser.png" alt="Selector de archivos del launcher">
+      <figcaption><b>Selector de archivos:</b> explorador propio con filtro por extensión.</figcaption>
+    </figure>
+  </div>
+
+  <h2>El juego en ejecución (P4AU de verdad)</h2>
+  <div class="grid">
+    <figure>
+      <img src="p4au_title.png" alt="Pantalla de título de P4AU">
+      <figcaption><b>Pantalla de título:</b> “P4AU — Persona 4 Arena Ultimax”, renderizada por el port.</figcaption>
+    </figure>
+    <figure>
+      <img src="p4au_main_menu.png" alt="Menú principal 3D de P4AU">
+      <figcaption><b>Menú principal 3D:</b> televisores, Historia, Combate, Práctica, RED y usuario Player2.</figcaption>
+    </figure>
+    <figure>
+      <img src="p4au_story_select.png" alt="Selección de capítulo de historia">
+      <figcaption><b>Modo Historia:</b> selección de capítulo “P4 / P4A: MODO Historia”.</figcaption>
+    </figure>
+    <figure>
+      <img src="p4au_opening_aigis.png" alt="Película de apertura de P4AU">
+      <figcaption><b>Película de apertura:</b> frame decodificado y mostrado por el port.</figcaption>
+    </figure>
+  </div>
+  <p>Nota: las capturas del juego se tomaron con el build Linux en modo headless (<code>NX_HEADLESS=1</code>, <code>NX_DUMP_FRAMES</code>), volcando frames reales del render; las del launcher salen de <code>NX_LAUNCHER_DUMP</code> sin abrir ventana.</p>
+</body>
+</html>
