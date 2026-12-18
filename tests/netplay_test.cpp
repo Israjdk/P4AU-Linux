@@ -7,13 +7,19 @@
 //   - authentication (P2P only): packets from a stranger (a different source port) are ignored — an input
 //     injection, a fake disconnect and a truncated packet must not change anything.
 //
-// Two topologies, chosen by argv:
+// Topologies and modes, chosen by argv:
 //   netplay_test                      peer-to-peer on localhost (the default)
 //   netplay_test relay <bin> [lat [jit]]
 //                                     through the private relay <bin> (tools/netplay_relay), with optional
 //                                     one-way latency/jitter in ms — the same path the game uses with
 //                                     NX_NET_RELAY. The orchestrator starts the relay, runs host+client
 //                                     through it, and checks the session exactly as in P2P.
+//   netplay_test desync               the two peers' state hashes diverge from a frame on: both detect the
+//                                     mismatch, freeze (on_frame holds), and the abort ends the session.
+//   netplay_test soak <bin> [lat [jit [frames]]]
+//                                     a soak through the relay: `frames` (default 600) of pseudo-random,
+//                                     peer-distinctive inputs with input delay 1 — the lockstep really waits
+//                                     every frame — and every recent input of the peer must arrive exactly.
 #include "netplay/netplay.h"
 #include "netplay/netplay_proto.h"
 
@@ -26,6 +32,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -80,8 +87,16 @@ void start_session(uint64_t) {}
 }  // namespace nx
 
 namespace nx::netplay {
-// A fixed state hash, so both peers agree on it (desync detection has something to compare).
-uint64_t state_hash() { return 0x5A5A5A5A5A5A5A5Aull; }
+// A fixed state hash, so both peers agree on it (desync detection has something to compare). In the desync test
+// (NX_NETPLAY_TEST_DESYNC_AT=<frame>): from that frame on the host and the client hash differently, so each
+// peer sees a mismatch against the other.
+uint64_t state_hash() {
+    const char* at = std::getenv("NX_NETPLAY_TEST_DESYNC_AT");
+    if (at && nx::g_frame.load() >= uint64_t(std::strtoull(at, nullptr, 10)))
+        return std::getenv("NX_NET_HOST") ? 0xBEEF000000000001ull : 0xBEEF000000000002ull;
+    return 0x5A5A5A5A5A5A5A5Aull;
+}
+bool has_exact_remote_input(uint64_t frame);  // netplay.cpp: an exact buffer hit (no prediction fallback)
 }  // namespace nx::netplay
 
 using namespace nx;
@@ -109,8 +124,76 @@ static bool g_relay = false;       // run through the relay instead of P2P
 static uint16_t g_p2p_port = 0;    // P2P: the game port both bind/use
 static std::string g_relay_addr;   // relay: "127.0.0.1:port"
 static std::string g_relay_room;   // relay: the room name
+static bool g_desync_test = false; // argv "desync": the hashes diverge, both peers freeze, an abort resumes
+static uint32_t g_soak_frames = 0; // argv "soak": play this many frames with pseudo-random inputs
+static std::atomic<bool> g_saw_desync{false};
+
+// ---- desync test ----------------------------------------------------------------
+void setup_desync_env() {
+    setenv("NX_NET_HASH_GATE", "15", 1);           // exchange hashes from frame 15 on (no need for 6000)
+    setenv("NX_NETPLAY_TEST_DESYNC_AT", "17", 1);  // from frame 17 the two peers hash differently
+}
+
+// Play past the divergence: both peers freeze (on_frame blocks while desynced); the aborter thread watches for
+// the freeze and aborts, ending the session for good — the game then advances alone.
+void run_desync_peer() {
+    std::thread aborter([] {
+        for (int i = 0; i < 400 && !netplay::desynced(); i++) nx::plat::sleep_ns(25'000'000);  // up to 10 s
+        if (netplay::desynced()) g_saw_desync = true;
+        netplay::abort_session();
+    });
+    for (uint32_t f = 1; f <= 80; f++) {
+        nx::g_frame = f;
+        netplay::feed_local_input(f, kHostButtons, 0, 0, 0, 0);
+        netplay::on_frame();  // freezes while the session is desynced, until the abort
+        nx::plat::sleep_ns(20'000'000);
+    }
+    aborter.join();
+    CHECK(g_saw_desync);         // the mismatch was detected and froze the session
+    CHECK(!netplay::active());   // the abort ended it for good
+    CHECK(netplay::on_frame());  // the game advances alone from here
+}
+
+// ---- soak -------------------------------------------------------------------------
+// A peer-distinctive pseudo-random input stream (an LCG, so the peer's expected value at any frame can be
+// recomputed here): the session must stay up, and every recent input of the peer must arrive exactly — a hole
+// the prediction papered over would show up as a wrong buttons value.
+constexpr uint64_t kSoakHostSeed = 0x9E3779B97F4A7C15ull;
+constexpr uint64_t kSoakClientSeed = 0xD1B54A32D192ED03ull;
+constexpr uint64_t kLcgMul = 6364136223846793005ull, kLcgAdd = 1442695040888963407ull;
+
+uint64_t soak_buttons(uint64_t seed, uint32_t f) {  // the peer's input at frame f: f LCG steps from its seed
+    uint64_t s = seed;
+    for (uint32_t k = 0; k < f; k++) s = s * kLcgMul + kLcgAdd;
+    return s;
+}
+
+void run_soak_peer(bool host) {
+    uint64_t mine = host ? kSoakHostSeed : kSoakClientSeed;
+    const uint64_t peer = host ? kSoakClientSeed : kSoakHostSeed;
+    for (uint32_t f = 1; f <= g_soak_frames; f++) {
+        nx::g_frame = f;
+        mine = mine * kLcgMul + kLcgAdd;
+        netplay::feed_local_input(f, mine, int32_t(mine >> 40), int32_t(mine >> 20), 0, 0);
+        netplay::on_frame();
+        if (f % 300 == 0) {
+            CHECK(netplay::active());
+            CHECK(!netplay::desynced());
+            nx::plat::sleep_ns(2'000'000);
+        }
+    }
+    nx::plat::sleep_ns(300'000'000);  // let the peer's last inputs arrive
+    for (uint32_t f = g_soak_frames > 50 ? g_soak_frames - 50 : 1; f + 10 <= g_soak_frames; f++) {
+        nx::plat::PadState p{};
+        CHECK(netplay::has_exact_remote_input(f));
+        CHECK(netplay::get_remote_input(f, p) && p.buttons == soak_buttons(peer, f));
+    }
+    CHECK(netplay::active());
+    CHECK(!netplay::desynced());
+}
 
 void run_host() {
+    if (g_desync_test) setup_desync_env();
     setenv("NX_NET_HOST", "1", 1);
     unsetenv("NX_NET_JOIN");
     if (g_relay) {
@@ -136,6 +219,19 @@ void run_host() {
         std::printf("host: never became active\n");
         std::fflush(stdout);
         _exit(1);
+    }
+
+    if (g_desync_test) {
+        run_desync_peer();
+        std::printf("host: %s (%d failure(s))\n", g_failures ? "FAILED" : "ok", g_failures);
+        std::fflush(stdout);
+        _exit(g_failures ? 1 : 0);
+    }
+    if (g_soak_frames) {
+        run_soak_peer(true);
+        std::printf("host: %s (%d failure(s))\n", g_failures ? "FAILED" : "ok", g_failures);
+        std::fflush(stdout);
+        _exit(g_failures ? 1 : 0);
     }
 
     // Play a few frames: advance, feed our input, run the lockstep (sends a FrameAdvance per frame).
@@ -191,6 +287,7 @@ void run_host() {
 }
 
 void run_client() {
+    if (g_desync_test) setup_desync_env();
     unsetenv("NX_NET_HOST");
     if (g_relay) {
         setenv("NX_NET_JOIN", "1", 1);  // the role; the address comes from NX_NET_RELAY
@@ -210,6 +307,19 @@ void run_client() {
         std::printf("client: never became active (no host?)\n");
         std::fflush(stdout);
         _exit(1);
+    }
+
+    if (g_desync_test) {
+        run_desync_peer();
+        std::printf("client: %s (%d failure(s))\n", g_failures ? "FAILED" : "ok", g_failures);
+        std::fflush(stdout);
+        _exit(g_failures ? 1 : 0);
+    }
+    if (g_soak_frames) {
+        run_soak_peer(false);
+        std::printf("client: %s (%d failure(s))\n", g_failures ? "FAILED" : "ok", g_failures);
+        std::fflush(stdout);
+        _exit(g_failures ? 1 : 0);
     }
 
     // Play the same frames: advance, feed our input, wait for the host's FrameAdvance (bounded per frame).
@@ -292,6 +402,23 @@ int main(int argc, char** argv) {
         relay_bin = argv[2];
         if (argc >= 4) latency_ms = std::atoi(argv[3]);
         if (argc >= 5) jitter_ms = std::atoi(argv[4]);
+    } else if (argc >= 2 && std::strcmp(argv[1], "desync") == 0) {
+        g_desync_test = true;  // P2P: the divergence is in the hashes, not the path
+    } else if (argc >= 2 && std::strcmp(argv[1], "soak") == 0) {
+        // netplay_test soak <relay_bin> [latency_ms] [jitter_ms] [frames]
+        if (argc < 3) {
+            std::printf("usage: netplay_test soak <relay_bin> [latency_ms] [jitter_ms] [frames]\n");
+            return 2;
+        }
+        g_relay = true;
+        g_soak_frames = argc >= 6 ? std::atoi(argv[5]) : 600;
+        if (g_soak_frames < 60) g_soak_frames = 60;
+        relay_bin = argv[2];
+        if (argc >= 4) latency_ms = std::atoi(argv[3]);
+        if (argc >= 5) jitter_ms = std::atoi(argv[4]);
+        // Input delay 1 + the relay's latency: the lockstep really waits every frame (the stress this soak is
+        // for; the game-level soak with the real deterministic mode is games/p4au/tools/netplay_soak.sh).
+        setenv("NX_NET_DELAY", "1", 1);
     }
 
     pid_t relay_pid = -1;

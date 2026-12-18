@@ -252,11 +252,11 @@ void end_session(const char* why) {
 }
 
 // ---- save-data hash ---------------------------------------------------------------------------
-// FNV-1a over every save's bbsave.dat under <data root>/user ("save", "save_<uid>", ...), sorted by path, each
-// path's length folded in: the two peers must run the same save data (the menu category, options and unlocks live
-// in bbsave.dat). 0 when there is no save data or no data root, and the exchange is then skipped. The game's
-// first boot creates the save, after netplay::start(): the network thread re-computes it for a minute before
-// giving up.
+// FNV-1a over every save's bbsave.dat under <data root>/user ("save", "save_<uid>", ...), sorted by path, the
+// CONTENTS only (two peers on one machine run different users, so the paths differ but the same save data must
+// hash the same): the two peers must run the same save data — the menu category, options and unlocks live in
+// bbsave.dat. 0 when there is no save data or no data root, and the exchange is then skipped. The game's first
+// boot creates the save, after netplay::start(): the network thread re-computes it for a minute before giving up.
 uint64_t compute_save_hash() {
     const std::string root = plat::data_root();
     if (root.empty()) return 0;
@@ -273,7 +273,6 @@ uint64_t compute_save_hash() {
     std::sort(files.begin(), files.end());
     uint64_t h = 0xCBF29CE484222325ull;
     for (const std::string& f : files) {
-        h = (h ^ uint64_t(f.size())) * 0x100000001B3ull;
         std::ifstream in(f, std::ios::binary);
         if (!in) return 0;
         char buf[8192];

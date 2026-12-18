@@ -108,6 +108,13 @@ if(NX_TESTS AND NOT ANDROID)
         # The same host+client integration test, but through the relay with a little latency/jitter.
         add_test(NAME netplay_relay COMMAND netplay_test relay $<TARGET_FILE:netplay_relay> 10 5)
         set_tests_properties(netplay_relay PROPERTIES TIMEOUT 90)
+        # The desync test: diverging state hashes freeze both peers; the abort ends the session for good.
+        add_test(NAME netplay_desync COMMAND netplay_test desync)
+        set_tests_properties(netplay_desync PROPERTIES TIMEOUT 60)
+        # A soak through the relay with real latency: input delay 1, 600 frames, and every recent peer input
+        # must arrive exactly (a hole the prediction papered over fails it).
+        add_test(NAME netplay_soak COMMAND netplay_test soak $<TARGET_FILE:netplay_relay> 30 10 600)
+        set_tests_properties(netplay_soak PROPERTIES TIMEOUT 240)
         # The relay's room listing (what the in-game lobby's "ACTUALIZAR" uses).
         add_executable(relay_list_test tests/relay_list_test.cpp)
         target_include_directories(relay_list_test PRIVATE runtime/src/netplay)
