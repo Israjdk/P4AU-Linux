@@ -442,10 +442,20 @@ public class Launcher extends Activity {
         build();
     }
 
+    boolean autoplayDone = false;
+
     @Override
     protected void onResume() {
         super.onResume();
         refresh();
+        // Debug/test helper: `am start ... --ez autoplay true` starts the game with the current data/config
+        // (used by adb test runs when the device blocks `input tap` injection).
+        if (!autoplayDone && getIntent() != null && getIntent().getBooleanExtra("autoplay", false)) {
+            autoplayDone = true;
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (readyToPlay()) launch();
+            }, 600);
+        }
     }
 
     // What the play button checks first (access, game file, keys, preparation); false when it started one of those.
