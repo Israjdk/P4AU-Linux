@@ -13,14 +13,20 @@
 #include <cstring>
 
 #ifndef NX_SHADERS_STANDALONE
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <thread>
 
 #include <nx/runtime.h>
 
 #include "platform.h"
 #include "vk_bridge.h"
 #endif
+
+#undef log  // avoid conflict with math.h log macro
 
 namespace nx::nvn {
 
@@ -238,6 +244,120 @@ const ShaderInfo* shader_by_hash(const std::string& hash) {
     std::lock_guard lk(k.lock);
     auto it = k.by_hash.find(hash);
     return it == k.by_hash.end() ? nullptr : it->second.get();
+}
+
+// ---- Async shader compilation worker pool ---------------------------------------
+namespace {
+
+struct ShaderTask {
+    std::string hash;
+    std::vector<uint32_t> words;
+    std::string record;
+    std::promise<const ShaderInfo*> promise;
+};
+
+struct ShaderWorkerPool {
+    std::mutex lock;
+    std::condition_variable cv;
+    std::queue<std::unique_ptr<ShaderTask>> queue;
+    std::vector<std::thread> workers;
+    std::atomic<bool> stop{false};
+    std::atomic<int> busy_count{0};
+};
+
+ShaderWorkerPool& worker_pool() {
+    static ShaderWorkerPool pool;
+    return pool;
+}
+
+void shader_worker_loop() {
+    auto& pool = worker_pool();
+    while (true) {
+        std::unique_ptr<ShaderTask> task;
+        {
+            std::unique_lock lk(pool.lock);
+            pool.cv.wait(lk, [&] { return pool.stop.load() || !pool.queue.empty(); });
+            if (pool.stop.load() && pool.queue.empty()) return;
+            if (pool.queue.empty()) continue;
+            task = std::move(pool.queue.front());
+            pool.queue.pop();
+            pool.busy_count++;
+        }
+
+        auto info = std::make_unique<ShaderInfo>();
+        const std::string* record_ptr = task->record.empty() ? nullptr : &task->record;
+        if (!make_shader_info(nullptr, nullptr, std::move(task->words), record_ptr, *info, nullptr)) {
+            task->promise.set_value(nullptr);
+        } else {
+            info->dynamic_uniforms = dynamic_uniform_bindings(info.get());
+            info->written_storage = written_storage_bindings(info.get());
+            info->masks_known = true;
+            Cache& k = cache();
+            std::lock_guard lk(cache().lock);
+            k.by_hash[task->hash] = std::move(info);
+            task->promise.set_value(cache().by_hash[task->hash].get());
+        }
+        pool.busy_count--;
+    }
+}
+
+}  // namespace
+
+void shader_workers_start(int num_threads) {
+    auto& pool = worker_pool();
+    std::lock_guard lk(pool.lock);
+    if (!pool.workers.empty()) return;
+    if (num_threads <= 0) num_threads = std::thread::hardware_concurrency();
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > 16) num_threads = 16;
+    pool.stop = false;
+    for (int i = 0; i < num_threads; ++i) {
+        pool.workers.emplace_back(shader_worker_loop);
+    }
+    log("nvn: shader worker pool started with %d threads", num_threads);
+}
+
+void shader_workers_stop() {
+    auto& pool = worker_pool();
+    {
+        std::lock_guard lk(pool.lock);
+        pool.stop = true;
+    }
+    pool.cv.notify_all();
+    for (auto& t : pool.workers) {
+        if (t.joinable()) t.join();
+    }
+    pool.workers.clear();
+}
+
+bool shader_workers_busy() {
+    return worker_pool().busy_count.load() > 0 || !worker_pool().queue.empty();
+}
+
+const ShaderInfo* shader_try_get(const std::string& hash) {
+    return shader_by_hash(hash);
+}
+
+void shader_wait(const std::string& hash) {
+    while (true) {
+        if (const ShaderInfo* info = shader_by_hash(hash)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void shader_compile_async(const std::string& hash, std::vector<uint32_t> words, const std::string& record) {
+    auto& pool = worker_pool();
+    auto task = std::make_unique<ShaderTask>();
+    task->hash = hash;
+    task->words = std::move(words);
+    task->record = std::move(record);
+    std::future<const ShaderInfo*> future = task->promise.get_future();
+    {
+        std::lock_guard lk(worker_pool().lock);
+        worker_pool().queue.push(std::move(task));
+    }
+    worker_pool().cv.notify_one();
+    (void)future;
 }
 
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {

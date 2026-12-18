@@ -237,6 +237,17 @@ const char* source_name(NvnSource s);
 // per hash). Hashing costs a pass over the block: call it when the program is set, not per draw.
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control);
 const ShaderInfo* shader_by_hash(const std::string& hash);  // one already loaded, or null
+
+// Async shader compilation: returns null if not ready yet, or the ShaderInfo when ready.
+// Call repeatedly until non-null, or use shader_wait(hash) to block until ready.
+const ShaderInfo* shader_try_get(const std::string& hash);  // non-blocking, returns null if still compiling
+void shader_wait(const std::string& hash);  // blocks until shader is ready
+
+// Shader compilation worker pool
+void shader_workers_start(int num_threads = 0);  // 0 = auto (hardware concurrency)
+void shader_workers_stop();
+bool shader_workers_busy();
+
 #endif
 
 }  // namespace nx::nvn

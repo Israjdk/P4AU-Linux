@@ -23,6 +23,7 @@
 #include "platform.h"
 
 #include <nx/game.h>
+#include "nvn_shaders.h"
 
 namespace nx::nvn {
 
@@ -310,6 +311,10 @@ bool init() {
         VK_API_VERSION_MINOR(props.apiVersion), g_family);
     g_failed = false;
     g_ready = true;
+
+    // Start shader compilation worker threads
+    nx::nvn::shader_workers_start();
+
     return true;
 }
 
