@@ -215,6 +215,13 @@ struct Decoder {
     // 8 stalled the opening film in the emulator (the reader blocked on video while the game held all 16 pictures);
     // 64 (about 2 s of either stream) still bounds the queue.
     static constexpr size_t kMaxBacklog = 64;
+    // Video frames are released to the game by their PTS, so the picture follows the audio: both the hardware codec
+    // (Android) and the FFmpeg software decoder (PC) run faster than real time while the game's feeder pulls pictures
+    // as fast as it can. Shared by both backends, hence outside their #ifdefs.
+    bool pace_ref_set = false;
+    bool pace_waiting = false;  // Acquire refused a future picture; the pump thread signals its event when due
+    uint64_t pace_ref_ns = 0;
+    int64_t pace_ref_pts = 0;
 #if defined(__ANDROID__)
     AMediaCodec* codec = nullptr;
     struct Input {
@@ -240,12 +247,6 @@ struct Decoder {
     std::deque<std::pair<std::vector<uint8_t>, int64_t>> pkt_queue;  // (data, pts)
     bool eos_sent = false;
     bool codec_eos = false;
-    // Video frames are released to the game by their PTS, so the picture follows the audio (PC decode is faster
-    // than real time while the game's feeder pulls pictures as fast as it can).
-    bool pace_ref_set = false;
-    bool pace_waiting = false;  // Acquire refused a future picture; the pump thread signals its event when due
-    uint64_t pace_ref_ns = 0;
-    int64_t pace_ref_pts = 0;
     AVFrame* eos_hold = nullptr;  // last decoded frame, held until EOF so it carries kEndOfStream
     bool has_eos_hold = false;
 #endif
@@ -277,6 +278,9 @@ struct Decoder {
         for (auto& o : outputs) o = {};
         ready.clear(), pending.clear();
         win = {}, win_from_ns = last_got_ns = last_sent_ns = 0;
+        pace_ref_set = false;
+        pace_waiting = false;
+        pace_ref_ns = pace_ref_pts = 0;
 #if defined(__ANDROID__)
         to_codec.clear();
         eos_sent = codec_eos = false;
@@ -284,9 +288,6 @@ struct Decoder {
 #if defined(NX_HAVE_FFMPEG)
         pkt_queue.clear();
         eos_sent = codec_eos = false;
-        pace_ref_set = false;
-        pace_waiting = false;
-        pace_ref_ns = pace_ref_pts = 0;
         if (eos_hold) av_frame_unref(eos_hold);
         has_eos_hold = false;
         if (avctx) avcodec_flush_buffers(avctx);
@@ -860,7 +861,10 @@ void movie_pump_thread(CPU& c) {
                 if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
 #elif defined(NX_HAVE_FFMPEG)
                 if (d->started && d->avctx && pump_ffmpeg(*d)) events.push_back(d->events[kOutputAvailable]);
-                if (d->started && d->avctx && !d->audio && d->pace_waiting && d->pace_ref_set && !d->ready.empty()) {
+#endif
+                // Video pacing wake-up (both backends): when the picture the game is waiting for becomes due, signal
+                // the output event so its reader retries the acquire.
+                if (d->started && !d->audio && d->pace_waiting && d->pace_ref_set && !d->ready.empty()) {
                     const int64_t diff = d->outputs[d->ready.front()].pts - d->pace_ref_pts;
                     const uint64_t due = d->pace_ref_ns + (diff > 0 ? uint64_t((__int128)diff * 1000) : 0);
                     if (now >= due) {
@@ -868,7 +872,6 @@ void movie_pump_thread(CPU& c) {
                         events.push_back(d->events[kOutputAvailable]);
                     }
                 }
-#endif
                 if (d->started && d->input_wanted && d->backlog() < Decoder::kMaxBacklog)
                     d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
 #if defined(__ANDROID__)
@@ -1103,8 +1106,9 @@ void DecoderAcquireOutputBufferIndex(CPU& c) {
         return void(c.x[0] = kTryAgain);
     }
     int index = d->ready.front();
-#if defined(NX_HAVE_FFMPEG)
-    if (d->avctx && !d->audio) {
+    // Video: hold a picture until its PTS is due so the picture follows the audio, on both backends (the hardware
+    // codec and FFmpeg both decode faster than real time). Audio is not paced here: the audio device consumes it.
+    if (!d->audio) {
         const uint64_t now = plat::monotonic_ns();
         const int64_t pts = d->outputs[index].pts;
         if (!d->pace_ref_set) {
@@ -1124,11 +1128,8 @@ void DecoderAcquireOutputBufferIndex(CPU& c) {
             }
         }
     }
-#endif
     d->ready.pop_front();
-#if defined(NX_HAVE_FFMPEG)
     d->pace_waiting = false;
-#endif
     ev_trace("acquired", index, int(d->ready.size()));
     d->win.acquired++;
     if (c.x[1]) st<int32_t>(c.x[1], index);
